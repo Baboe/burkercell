@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 
 
 class Mode(str, Enum):
@@ -30,9 +31,25 @@ class Chamber:
     strip_mm: float = 0.05
     depth_mm: float = 0.1
 
+    square_area_override_mm2: float | None = None
+    small_square_side_mm: float = 0.05
+    small_square_area_override_mm2: float | None = None
+
+    def __post_init__(self):
+        for v in (self.square_side_mm, self.small_square_side_mm, self.depth_mm,
+                  self.square_area_mm2, self.small_square_area_mm2):
+            if not math.isfinite(v) or v <= 0:
+                raise ValueError("Chamber dimensions and areas must be positive and finite.")
+
+    @property
+    def small_square_area_mm2(self) -> float:
+        return (self.small_square_side_mm ** 2 if self.small_square_area_override_mm2 is None
+                else self.small_square_area_override_mm2)
+
     @property
     def square_area_mm2(self) -> float:
-        return self.square_side_mm ** 2
+        return (self.square_side_mm ** 2 if self.square_area_override_mm2 is None
+                else self.square_area_override_mm2)
 
     @property
     def square_volume_ml(self) -> float:
@@ -86,6 +103,7 @@ class SquareCount:
     total: int = 0
     live: int = 0
     dead: int = 0
+    small: bool = False
 
 
 @dataclass
@@ -96,6 +114,23 @@ class CountResult:
     per_square: list[SquareCount]
     dilution: float
     chamber: Chamber
+
+    @property
+    def n_small(self) -> int:
+        return sum(s.small for s in self.per_square)
+
+    @property
+    def n_large(self) -> int:
+        return self.n_squares - self.n_small
+
+    @property
+    def counted_area_mm2(self) -> float:
+        return (self.n_large * self.chamber.square_area_mm2 +
+                self.n_small * self.chamber.small_square_area_mm2)
+
+    @property
+    def counted_volume_ml(self) -> float:
+        return self.counted_area_mm2 * self.chamber.depth_mm * 0.001
 
     @property
     def n_squares(self) -> int:

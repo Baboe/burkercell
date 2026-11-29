@@ -58,7 +58,7 @@ counted, faded circles are outside the selected squares.</p>
 square (0.2 mm × 0.2 mm × 0.1 mm = 0.004 µL), i.e. mean × dilution × 250 000
 cells/mL for a standard Bürker chamber.</p>
 <p>Use <b>Manual entry</b> when you count by eye at the microscope; it has a
-keyboard tally counter (L, D, N, Backspace).</p>
+keyboard tally counter (L, D, N, Backspace). Select a large or small square row to tally that type. Either square count may be zero, but count at least one square. Concentration uses total cells divided by combined counted volume times dilution. Do not count overlapping areas twice.</p>
 <p>Navigation: mouse wheel = zoom, middle button or Alt+drag = pan, F = fit.</p>
 """
 
@@ -236,12 +236,25 @@ class MainWindow(QMainWindow):
         self.sq_side.setDecimals(3)
         self.sq_side.setValue(0.2)
         self.sq_side.setSuffix(" mm")
+        self.sq_area = QDoubleSpinBox()
+        self.small_area = QDoubleSpinBox()
+        for area in (self.sq_area, self.small_area):
+            area.setDecimals(8)
+            area.setRange(0.00000001, 100)
+            area.setSingleStep(0.0001)
+            area.setEnabled(False)
+        self.sq_area_manual = QCheckBox("Manual large area override")
+        self.small_area_manual = QCheckBox("Manual small area override")
+        self.small_side = QDoubleSpinBox()
+        self.small_side.setDecimals(5)
+        self.small_side.setRange(0.0001, 10)
+        self.small_side.setValue(0.05)
         self.chamber_depth = QDoubleSpinBox()
         self.chamber_depth.setRange(0.01, 1)
         self.chamber_depth.setDecimals(3)
         self.chamber_depth.setValue(0.1)
         self.chamber_depth.setSuffix(" mm")
-        for w in (self.sq_side, self.chamber_depth, self.dilution):
+        for w in (self.sq_side, self.chamber_depth, self.dilution, self.sq_area, self.small_side, self.small_area):
             w.valueChanged.connect(self._refresh)
             w.valueChanged.connect(self.manual.settings_changed)
         cg, cgl = theme.card("Chamber")
@@ -251,7 +264,33 @@ class MainWindow(QMainWindow):
                          "large squares (0.05 mm for small squares), 0.1 mm deep.")
         ch_hint.setWordWrap(True)
         ch_hint.setObjectName("hint")
-        cf.addRow("Counting square side:", self.sq_side)
+        cf.addRow("Counting square side (mm):", self.sq_side)
+        cf.addRow("Counting square area (mm²):", self.sq_area)
+        cf.addRow(self.sq_area_manual)
+        cf.addRow("Small square side (mm):", self.small_side)
+        cf.addRow("Small square area (mm²):", self.small_area)
+        cf.addRow(self.small_area_manual)
+        self.area_hint = QLabel()
+        self.area_hint.setWordWrap(True)
+        cf.addRow(self.area_hint)
+        def update_area_hint():
+            for side, area, manual in ((self.sq_side, self.sq_area, self.sq_area_manual),
+                                        (self.small_side, self.small_area, self.small_area_manual)):
+                area.setEnabled(manual.isChecked())
+                if not manual.isChecked():
+                    blocked = area.blockSignals(True)
+                    area.setValue(side.value() ** 2)
+                    area.blockSignals(blocked)
+            ch = self.chamber()
+            self.area_hint.setText(f"Effective areas: large {ch.square_area_mm2:.8g} mm²; "
+                                   f"small {ch.small_square_area_mm2:.8g} mm²")
+        for widget in (self.sq_side, self.sq_area, self.small_side, self.small_area):
+            widget.valueChanged.connect(update_area_hint)
+        for manual in (self.sq_area_manual, self.small_area_manual):
+            manual.toggled.connect(update_area_hint)
+            manual.toggled.connect(self._refresh)
+            manual.toggled.connect(self.manual.settings_changed)
+        update_area_hint()
         cf.addRow("Depth:", self.chamber_depth)
         cgl.addWidget(ch_hint)
 
@@ -370,7 +409,10 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "chamber_depth"):  # called while the UI is being built
             return Chamber()
         return Chamber(square_side_mm=self.sq_side.value(), depth_mm=self.chamber_depth.value(),
-                       strip_mm=self.sq_side.value() / 4)
+                       strip_mm=self.sq_side.value() / 4,
+                        square_area_override_mm2=self.sq_area.value() if self.sq_area_manual.isChecked() else None,
+                        small_square_side_mm=self.small_side.value(),
+                        small_square_area_override_mm2=self.small_area.value() if self.small_area_manual.isChecked() else None)
 
     def params(self) -> DetectParams:
         return DetectParams(mode=self.mode.currentData(), cell_diameter_um=self.diam_um.value(),
@@ -390,6 +432,13 @@ class MainWindow(QMainWindow):
             self.split.setChecked(str(s.value("split", "true")).lower() == "true")
             self.sq_side.setValue(float(s.value("sq_side", 0.2)))
             self.chamber_depth.setValue(float(s.value("depth", 0.1)))
+            self.sq_area_manual.setChecked(str(s.value("sq_area_manual", "false")).lower() == "true")
+            if self.sq_area_manual.isChecked():
+                self.sq_area.setValue(float(s.value("sq_area", 0.04)))
+            self.small_side.setValue(float(s.value("small_side", 0.05)))
+            self.small_area_manual.setChecked(str(s.value("small_area_manual", "false")).lower() == "true")
+            if self.small_area_manual.isChecked():
+                self.small_area.setValue(float(s.value("small_area", 0.0025)))
         except (TypeError, ValueError):
             pass
         self._mode_changed()
@@ -405,6 +454,11 @@ class MainWindow(QMainWindow):
         s.setValue("split", self.split.isChecked())
         s.setValue("sq_side", self.sq_side.value())
         s.setValue("depth", self.chamber_depth.value())
+        s.setValue("sq_area_manual", self.sq_area_manual.isChecked())
+        s.setValue("small_area_manual", self.small_area_manual.isChecked())
+        s.setValue("sq_area", self.sq_area.value())
+        s.setValue("small_side", self.small_side.value())
+        s.setValue("small_area", self.small_area.value())
         super().closeEvent(ev)
 
     # =============================================================== state
@@ -436,7 +490,7 @@ class MainWindow(QMainWindow):
             big = s.live_per_ml if mode == Mode.TRYPAN and s.live_per_ml is not None else s.concentration_per_ml
             self.res_big.setText(_sup(format_conc(big)) if s.n_squares else "–")
             self.res_big_sub.setText(("live cells/mL" if mode == Mode.TRYPAN else "cells/mL")
-                                     + (f" · {s.viability_percent:.0f} % viable" if mode == Mode.TRYPAN and s.viability_percent is not None else "")
+                                     + (f" · {s.viability_percent:.2f} % viable" if mode == Mode.TRYPAN and s.viability_percent is not None else "")
                                      + " · this image")
         else:
             self.view.set_overlay(None, [], [], [], mode)
@@ -734,8 +788,8 @@ class MainWindow(QMainWindow):
     def export_manual(self):
         m = self.manual
         s = m.summary()
-        if s.total == 0:
-            QMessageBox.information(self, "Export", "Enter some counts first.")
+        if s.n_squares == 0:
+            QMessageBox.information(self, "Export", "Count at least one square first.")
             return
         path = self._save_dialog("Export manual count", "foscount_manual.xlsx")
         if path:

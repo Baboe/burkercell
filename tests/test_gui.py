@@ -39,3 +39,35 @@ def test_main_window_flow(app, tmp_path):
     m._tally(1)
     assert m.summary().total == 4 and m.summary().dead == 1
     w.close()
+
+
+def test_manual_small_and_mixed(app):
+    from foscount.gui.manual_entry import ManualEntry
+    from foscount.core.models import Chamber, Mode
+    mode = Mode.UNSTAINED
+    m = ManualEntry(lambda: mode, lambda: 2.0, Chamber)
+    m.n_small.setValue(2)
+    m.n_squares.setValue(0)
+    m.table.setCurrentCell(0, 0)
+    m._tally(0)
+    m._next()
+    m._tally(0)
+    assert m.summary().n_small == 2
+    assert m.summary().concentration_per_ml == pytest.approx(8e6)
+    m.n_squares.setValue(1)
+    m.table.setCurrentCell(0, 0)
+    m._tally(0)
+    assert m.summary().total == 3
+    assert m.summary().mean_per_square is None
+    mode = Mode.TRYPAN
+    m.settings_changed()
+    m.table.setCurrentCell(1, 0)
+    m._tally(1)
+    assert m.summary().dead == 1
+    m._undo_last()
+    assert m.summary().dead == 0
+    m.n_squares.setValue(0)
+    m.n_small.setValue(0)
+    m._tally(0)
+    assert m.summary().n_squares == 0
+    m.close()

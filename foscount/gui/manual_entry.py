@@ -29,11 +29,15 @@ class ManualEntry(QWidget):
         self._mode = mode_getter()
 
         self.n_squares = QSpinBox()
-        self.n_squares.setRange(1, 400)
+        self.n_squares.setRange(0, 400)
         self.n_squares.setValue(1)
 
+        self.n_small = QSpinBox()
+        self.n_small.setRange(0, 400)
+        self._row_types = []
         form = QFormLayout()
         form.addRow("Large squares counted:", self.n_squares)
+        form.addRow("Small squares counted:", self.n_small)
         note = QLabel("Mode, dilution and chamber are taken from the settings panel on the right.")
         note.setWordWrap(True)
         note.setObjectName("hint")
@@ -72,7 +76,7 @@ class ManualEntry(QWidget):
         lay.addLayout(top)
         lay.addWidget(tally)
         lay.addWidget(self.table, 1)
-        hint = QLabel("Count the cells inside each large square (0.2 × 0.2 mm). "
+        hint = QLabel("Select a large or small square row to tally. Do not count overlapping regions twice. "
                       "Count cells touching the top and left lines, not those "
                       "touching the bottom and right lines.")
         hint.setWordWrap(True)
@@ -80,6 +84,7 @@ class ManualEntry(QWidget):
         lay.addWidget(hint)
 
         self.n_squares.valueChanged.connect(self._resize)
+        self.n_small.valueChanged.connect(self._resize)
         self.table.itemChanged.connect(self._item_changed)
         self.btn_live.clicked.connect(lambda: self._tally(0))
         self.btn_dead.clicked.connect(lambda: self._tally(1))
@@ -112,21 +117,23 @@ class ManualEntry(QWidget):
         return ["Cells"] if self.current_mode == Mode.UNSTAINED else ["Live", "Dead"]
 
     def _rebuild(self) -> None:
-        old = self._values()
+        old = dict(zip(self._row_types, self._values()))
+        self._row_types = [(False, i) for i in range(self.n_squares.value())] + [(True, i) for i in range(self.n_small.value())]
         self._updating = True
         cols = self._columns()
         self.table.setColumnCount(len(cols))
         self.table.setHorizontalHeaderLabels(cols)
-        self.table.setRowCount(self.n_squares.value())
+        self.table.setRowCount(len(self._row_types))
         for r in range(self.table.rowCount()):
             for c in range(len(cols)):
-                v = old[r][c] if r < len(old) and c < len(old[r]) else 0
+                previous = old.get(self._row_types[r], [])
+                v = previous[c] if c < len(previous) else 0
                 self.table.setItem(r, c, QTableWidgetItem(str(v)))
-        self.table.setVerticalHeaderLabels([f"Square {i + 1}" for i in range(self.table.rowCount())])
+        self.table.setVerticalHeaderLabels([f"{'Small' if small else 'Large'} {i + 1}" for small, i in self._row_types])
         self._updating = False
         self.btn_dead.setEnabled(self.current_mode == Mode.TRYPAN)
         self._undo.clear()
-        if self.table.currentRow() < 0:
+        if self.table.rowCount() and self.table.currentRow() < 0:
             self.table.setCurrentCell(0, 0)
         self.refresh()
 
@@ -141,7 +148,7 @@ class ManualEntry(QWidget):
                 it = self.table.item(r, c)
                 try:
                     row.append(max(0, int(float(it.text()))) if it else 0)
-                except ValueError:
+                except (ValueError, OverflowError):
                     row.append(0)
             out.append(row)
         return out
@@ -151,6 +158,8 @@ class ManualEntry(QWidget):
             self.refresh()
 
     def _tally(self, col: int) -> None:
+        if not self.table.rowCount():
+            return
         if col == 1 and self.current_mode != Mode.TRYPAN:
             return
         r = max(0, self.table.currentRow())
@@ -165,10 +174,16 @@ class ManualEntry(QWidget):
         self.refresh()
 
     def _next(self) -> None:
-        r = self.table.currentRow() + 1
-        if r >= self.table.rowCount():
-            self.n_squares.setValue(r + 1)
-        self.table.setCurrentCell(r, 0)
+        if not self._row_types:
+            return
+        r = max(0, self.table.currentRow())
+        small, i = self._row_types[r]
+        spin = self.n_small if small else self.n_squares
+        if i + 1 >= spin.value():
+            if spin.value() == spin.maximum():
+                return
+            spin.setValue(i + 2)
+        self.table.setCurrentCell(self._row_types.index((small, i + 1)), 0)
 
     def _undo_last(self) -> None:
         if not self._undo:
@@ -194,11 +209,11 @@ class ManualEntry(QWidget):
     # -------------------------------------------------------------- results
     def per_square(self) -> list[SquareCount]:
         out = []
-        for row in self._values():
+        for (small, _), row in zip(self._row_types, self._values()):
             if self.current_mode == Mode.UNSTAINED:
-                out.append(SquareCount(total=row[0], live=row[0], dead=0))
+                out.append(SquareCount(total=row[0], live=row[0], dead=0, small=small))
             else:
-                out.append(SquareCount(total=row[0] + row[1], live=row[0], dead=row[1]))
+                out.append(SquareCount(total=row[0] + row[1], live=row[0], dead=row[1], small=small))
         return out
 
     def count_result(self) -> CountResult:
@@ -210,4 +225,7 @@ class ManualEntry(QWidget):
 
     def refresh(self) -> None:
         self.result.setText(summary_html("Manual count", self.summary(), self.current_mode))
+        for button in (self.btn_live, self.btn_next, self.btn_clear):
+            button.setEnabled(bool(self._row_types))
+        self.btn_dead.setEnabled(bool(self._row_types) and self.current_mode == Mode.TRYPAN)
         self.changed.emit()

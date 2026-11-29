@@ -124,3 +124,21 @@ Layout:
 - `foscount/core` holds the image analysis (grid detection, cell detection, counting rule, concentration, export, batch). It does not depend on Qt.
 - `foscount/gui` holds the PySide6 desktop interface (`theme.py` contains the visual style).
 - `tests` covers the calculations, the counting rule, grid and cell detection on synthetic images, export, batch and a GUI smoke test.
+
+
+### Counting large and small squares manually
+
+In Chamber settings, the large side defaults to 0.2 mm and the small side to
+0.05 mm. Their calculated areas are 0.04 and 0.0025 mm². Enable the relevant
+manual area override to enter a positive custom area; disable it to return to
+side squared. Grid detection still uses the large side, not the area override.
+In Manual entry specify the large and small square counts (either may be zero,
+but at least one is needed). Select a labelled row to tally with L/C or D;
+N advances within that square type and Backspace undoes the last tally.
+Do not count overlapping regions twice. Total counted area is the sum of each
+square type's count times its area. Volume in mL is area × depth × 0.001.
+Concentration is total cells × dilution / volume; live concentration uses the
+same volume. Viability is live / total × 100. Mixed-size pooled mean and CV are
+omitted rather than comparing unequal squares. Exports contain both square
+counts, both effective areas and separate per-type counts, with full numeric
+precision and four mantissa decimals in Excel scientific notation.

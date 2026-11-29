@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import tempfile
+import cv2
 
 import numpy as np
 from PySide6.QtCore import QSettings, Qt, QTimer
@@ -17,6 +19,9 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 from .. import __version__
 from ..core.analysis import ImageAnalysis, write_image
 from ..core.concentration import format_conc, summarize
+from ..core.dilution import Dilution
+from .dilution_dialog import DilutionDialog
+from .obs_dialog import OBSDialog
 from ..core.detection import DetectParams, score_single_cell
 from ..core.export import make_row, write_rows
 from ..core.grid import empty_grid, to_grid_frame
@@ -38,7 +43,7 @@ automatically: the counting grid is detected and all <i>complete</i> large squar
 <li>Choose the <b>mode</b>: <i>Unstained</i> counts all cells; <i>Trypan blue</i>
 classifies cells as live (clear) or dead (blue). Adjust the <b>dead threshold</b>
 until the classification matches what you see.</li>
-<li>Enter the <b>dilution factor</b> (e.g. 2 when mixing 1:1 with trypan blue).</li>
+<li>Enter the original dilution factor before dye. In trypan mode enter the actual aliquot volume mixed with dye and the added dye volume; zero dye preserves old settings. The effective dilution is calculated automatically. Do not include the dye correction twice.</li>
 <li>Check the result. Correct it with the tools above the image:
  <ul>
  <li><b>Edit cells</b>: left-click empty space = add a cell (Shift+click = add a
@@ -49,7 +54,7 @@ until the classification matches what you see.</li>
  was not found.</li>
  </ul></li>
 <li>All images of the list are pooled into one <b>sample</b> result.</li>
-<li>Export with File ▸ Export results (CSV/Excel) or Export annotated images.</li>
+<li>Export with File ▸ Export results (CSV/Excel/PDF) or Export annotated images.</li>
 </ol>
 <p><b>Counting rule</b>: cells touching the top or left line of a square are
 counted, cells touching the bottom or right line are not. Bold circles are
@@ -59,6 +64,8 @@ square (0.2 mm × 0.2 mm × 0.1 mm = 0.004 µL), i.e. mean × dilution × 250 00
 cells/mL for a standard Bürker chamber.</p>
 <p>Use <b>Manual entry</b> when you count by eye at the microscope; it has a
 keyboard tally counter (L, D, N, Backspace). Select a large or small square row to tally that type. Either square count may be zero, but count at least one square. Concentration uses total cells divided by combined counted volume times dilution. Do not count overlapping areas twice.</p>
+<p>Calculate working dilution uses the pooled image or current manual concentration, corrected for dye. Use the original suspension, not the stained aliquot. PDF reports include annotated images when available.</p>
+<p>OBS 28+: Tools → WebSocket Server Settings → Enable WebSocket server (port 4455). Set authentication and enter the same password in Capture image. Connect, choose the microscope input, and capture repeatedly; optionally archive PNGs. Avoid duplicate fields.</p>
 <p>Navigation: mouse wheel = zoom, middle button or Alt+drag = pan, F = fit.</p>
 """
 
@@ -77,6 +84,7 @@ class MainWindow(QMainWindow):
         self.resize(1400, 860)
         self.setAcceptDrops(True)
         self.analyses: list[ImageAnalysis] = []
+        self._capture_dir = tempfile.TemporaryDirectory(prefix="foscount_obs_")
         self.settings = QSettings("Foscount", "Foscount")
         self._redetect = QTimer(self, singleShot=True, interval=500)
         self._redetect.timeout.connect(self._auto_redetect)
@@ -112,6 +120,9 @@ class MainWindow(QMainWindow):
         hb.addWidget(b_add)
         hb.addWidget(b_rem)
         ll.addLayout(hb)
+        b_capture = QPushButton("Capture image")
+        b_capture.clicked.connect(self.capture_image)
+        ll.addWidget(b_capture)
 
         # ---- centre: image tab + manual tab
         self.view = ImageView()
@@ -152,7 +163,7 @@ class MainWindow(QMainWindow):
         il.addLayout(tools)
         il.addWidget(self.view, 1)
         self.manual = ManualEntry(lambda: self.mode.currentData() if hasattr(self, "mode") else Mode.UNSTAINED,
-                                  lambda: self.dilution.value() if hasattr(self, "dilution") else 1.0,
+                                  lambda: self.effective_dilution() if hasattr(self, "dye_ul") else 1.0,
                                   self.chamber)
         b_mexp = QPushButton("Export manual count…")
         b_mexp.setProperty("variant", "primary")
@@ -176,13 +187,27 @@ class MainWindow(QMainWindow):
         self.dilution.setRange(0.001, 1e6)
         self.dilution.setDecimals(3)
         self.dilution.setValue(1.0)
-        self.dilution.setToolTip("Total dilution factor (1 = undiluted, 2 = 1:1 with trypan blue)")
+        self.dilution.setToolTip("Original dilution before adding dye. With zero dye, legacy total dilution values still work.")
         sg, sgl = theme.card("Sample")
         sf = QFormLayout()
         sgl.addLayout(sf)
         sf.addRow("Name:", self.sample)
         sf.addRow("Mode:", self.mode)
-        sf.addRow("Dilution factor:", self.dilution)
+        sf.addRow("Original dilution factor:", self.dilution)
+        self.suspension_ul = QDoubleSpinBox()
+        self.suspension_ul.setDecimals(3)
+        self.suspension_ul.setRange(0.001, 1e9)
+        self.suspension_ul.setValue(100)
+        self.suspension_ul.setToolTip("Actual aliquot mixed with dye, not the full prepared suspension")
+        self.dye_ul = QDoubleSpinBox()
+        self.dye_ul.setDecimals(3)
+        self.dye_ul.setRange(0, 1e9)
+        self.dye_ul.setValue(0)
+        self.effective_label = QLabel()
+        self.effective_label.setWordWrap(True)
+        sf.addRow("Suspension mixed (µL):", self.suspension_ul)
+        sf.addRow("Trypan blue added (µL):", self.dye_ul)
+        sf.addRow("Effective dilution:", self.effective_label)
 
         self.diam_um = QDoubleSpinBox()
         self.diam_um.setRange(1, 200)
@@ -254,7 +279,7 @@ class MainWindow(QMainWindow):
         self.chamber_depth.setDecimals(3)
         self.chamber_depth.setValue(0.1)
         self.chamber_depth.setSuffix(" mm")
-        for w in (self.sq_side, self.chamber_depth, self.dilution, self.sq_area, self.small_side, self.small_area):
+        for w in (self.sq_side, self.chamber_depth, self.dilution, self.sq_area, self.small_side, self.small_area, self.suspension_ul, self.dye_ul):
             w.valueChanged.connect(self._refresh)
             w.valueChanged.connect(self.manual.settings_changed)
         cg, cgl = theme.card("Chamber")
@@ -333,6 +358,9 @@ class MainWindow(QMainWindow):
         rl.addWidget(self.res_big_sub)
         rl.addWidget(self.res_img)
         rl.addWidget(self.res_sample)
+        b_work = QPushButton("Calculate working dilution")
+        b_work.clicked.connect(self.calculate_working_dilution)
+        rl.addWidget(b_work)
 
         right = QWidget()
         right.setObjectName("sideInner")
@@ -391,7 +419,7 @@ class MainWindow(QMainWindow):
         act(m, "&Open images…", self.open_images, QKeySequence.StandardKey.Open)
         act(m, "&Batch process folder…", self.batch, "Ctrl+B")
         m.addSeparator()
-        act(m, "&Export results (CSV / Excel)…", self.export_results, "Ctrl+E")
+        act(m, "&Export results (CSV / Excel / PDF)…", self.export_results, "Ctrl+E")
         act(m, "Export &annotated images…", self.export_annotated, "Ctrl+Shift+E")
         m.addSeparator()
         act(m, "&Quit", self.close, QKeySequence.StandardKey.Quit)
@@ -405,6 +433,37 @@ class MainWindow(QMainWindow):
             "Always check the automatic result visually."))
 
     # ============================================================ settings
+    def dilution_settings(self):
+        return Dilution(self.dilution.value(), self.suspension_ul.value(), self.dye_ul.value())
+
+    def effective_dilution(self):
+        return self.dilution_settings().effective(self.mode.currentData())
+
+    def dilution_metadata(self):
+        return self.dilution_settings().metadata(self.mode.currentData())
+
+    def active_summary(self):
+        return self.manual.summary() if self.tabs.currentIndex() == 1 else self.sample_summary()
+
+    def calculate_working_dilution(self):
+        summary = self.active_summary()
+        if not summary.n_squares or not summary.total:
+            QMessageBox.information(self, "Working dilution", "Count cells first.")
+            return
+        DilutionDialog(summary, self).exec()
+
+    def capture_image(self):
+        dialog = OBSDialog(self, self._capture_dir.name, self.params, self.chamber)
+        dialog.captured.connect(self._add_capture)
+        dialog.exec()
+
+    def _add_capture(self, analysis):
+        self.analyses.append(analysis)
+        self.list.addItem(analysis.name)
+        self.tabs.setCurrentIndex(0)
+        self.list.setCurrentRow(len(self.analyses) - 1)
+        self._refresh()
+
     def chamber(self) -> Chamber:
         if not hasattr(self, "chamber_depth"):  # called while the UI is being built
             return Chamber()
@@ -425,6 +484,8 @@ class MainWindow(QMainWindow):
         try:
             self.mode.setCurrentIndex(int(s.value("mode", 0)))
             self.dilution.setValue(float(s.value("dilution", 1.0)))
+            self.suspension_ul.setValue(float(s.value("suspension_ul", 100)))
+            self.dye_ul.setValue(float(s.value("dye_ul", 0)))
             self.diam_um.setValue(float(s.value("diam_um", 12)))
             self.diam_px.setValue(float(s.value("diam_px", 20)))
             self.sens.setValue(int(s.value("sens", 50)))
@@ -447,6 +508,8 @@ class MainWindow(QMainWindow):
         s = self.settings
         s.setValue("mode", self.mode.currentIndex())
         s.setValue("dilution", self.dilution.value())
+        s.setValue("suspension_ul", self.suspension_ul.value())
+        s.setValue("dye_ul", self.dye_ul.value())
         s.setValue("diam_um", self.diam_um.value())
         s.setValue("diam_px", self.diam_px.value())
         s.setValue("sens", self.sens.value())
@@ -459,6 +522,7 @@ class MainWindow(QMainWindow):
         s.setValue("sq_area", self.sq_area.value())
         s.setValue("small_side", self.small_side.value())
         s.setValue("small_area", self.small_area.value())
+        self._capture_dir.cleanup()
         super().closeEvent(ev)
 
     # =============================================================== state
@@ -469,11 +533,12 @@ class MainWindow(QMainWindow):
 
     def _refresh(self):
         mode = self.mode.currentData()
+        self.effective_label.setText(f"{self.effective_dilution():.8g} (×{self.dilution_metadata()['trypan_correction']:.8g} dye correction)")
         a = self.cur
         if a is not None:
             counts, assign = a.counts()
             self.view.set_overlay(a.grid, a.cells, assign, counts, mode)
-            s = a.summary(mode, self.dilution.value(), self.chamber())
+            s = a.summary(mode, self.effective_dilution(), self.chamber())
             title = f"This image ({a.name})"
             extra = ""
             if not a.grid_found and not (a.grid and a.grid.squares):
@@ -532,7 +597,7 @@ class MainWindow(QMainWindow):
 
     def sample_summary(self):
         return summarize(CountResult(self.mode.currentData(), self.sample_counts(),
-                                     self.dilution.value(), self.chamber()))
+                                     self.effective_dilution(), self.chamber()))
 
     # =========================================================== loading
     def open_images(self):
@@ -659,6 +724,8 @@ class MainWindow(QMainWindow):
 
     def _mode_changed(self, *_):
         trypan = self.mode.currentData() == Mode.TRYPAN
+        self.suspension_ul.setEnabled(trypan)
+        self.dye_ul.setEnabled(trypan)
         self.dead_thr.setEnabled(trypan)
         self.dead_row_lbl.setEnabled(trypan)
         for a in self.analyses:
@@ -749,7 +816,7 @@ class MainWindow(QMainWindow):
 
     # ============================================================= export
     def _rows(self) -> list[dict]:
-        mode, dil, ch = self.mode.currentData(), self.dilution.value(), self.chamber()
+        mode, dil, ch = self.mode.currentData(), self.effective_dilution(), self.chamber()
         sample = self.sample.text().strip() or "sample"
         rows = []
         for a in self.analyses:
@@ -757,30 +824,40 @@ class MainWindow(QMainWindow):
             s = summarize(CountResult(mode, counts, dil, ch))
             manual = any(c.manual for c in a.cells)
             rows.append(make_row(sample, a.name, mode, dil, ch, counts, s,
-                                 "auto + manual corrections" if manual else "auto"))
+                                 "auto + manual corrections" if manual else "auto", self.dilution_metadata()))
         if len(self.analyses) > 1:
             rows.append(make_row(sample, "ALL", mode, dil, ch, self.sample_counts(),
-                                 self.sample_summary(), "pooled"))
+                                 self.sample_summary(), "pooled", self.dilution_metadata()))
         return rows
 
     def _save_dialog(self, title: str, default: str) -> str | None:
         start = os.path.join(str(self.settings.value("last_dir", os.path.expanduser("~"))), default)
         path, flt = QFileDialog.getSaveFileName(self, title, start,
-                                                "Excel (*.xlsx);;CSV (*.csv)")
+                                                "Excel (*.xlsx);;CSV (*.csv);;PDF (*.pdf)")
         if not path:
             return None
         if not os.path.splitext(path)[1]:
-            path += ".csv" if "csv" in flt.lower() else ".xlsx"
+            path += ".pdf" if "pdf" in flt.lower() else ".csv" if "csv" in flt.lower() else ".xlsx"
         return path
 
     def export_results(self):
+        if self.tabs.currentIndex() == 1:
+            self.export_manual()
+            return
         if not self.analyses:
             QMessageBox.information(self, "Export", "No images analysed yet.")
             return
         path = self._save_dialog("Export results", "foscount_results.xlsx")
         if path:
             try:
-                write_rows(self._rows(), path)
+                rows = self._rows()
+                images = {}
+                if path.lower().endswith(".pdf"):
+                    for a in self.analyses:
+                        ok, png = cv2.imencode(".png", a.annotated(self.mode.currentData()))
+                        if ok:
+                            images[(rows[0]["sample"], a.name)] = png.tobytes()
+                write_rows(rows, path, images=images)
                 self.statusBar().showMessage(f"Saved {path}", 8000)
             except Exception as e:
                 QMessageBox.critical(self, "Export", f"Could not save:\n{e}")
@@ -794,7 +871,7 @@ class MainWindow(QMainWindow):
         path = self._save_dialog("Export manual count", "foscount_manual.xlsx")
         if path:
             row = make_row(self.sample.text().strip() or "sample", "-", m.current_mode,
-                           self.dilution.value(), self.chamber(), m.per_square(), s, "manual")
+                           self.effective_dilution(), self.chamber(), m.per_square(), s, "manual", self.dilution_metadata())
             try:
                 write_rows([row], path)
                 self.statusBar().showMessage(f"Saved {path}", 8000)
@@ -815,7 +892,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Saved {len(self.analyses)} annotated images to {d}", 8000)
 
     def batch(self):
-        BatchDialog(self.params(), self.chamber(), self.dilution.value(), self).exec()
+        BatchDialog(self.params(), self.chamber(), self.effective_dilution(), self,
+                    dilution_details=self.dilution_metadata()).exec()
 
     def _help(self):
         box = QMessageBox(self)

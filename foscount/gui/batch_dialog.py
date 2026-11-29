@@ -53,12 +53,13 @@ def _path_row(edit: QLineEdit, title: str, parent) -> QWidget:
 
 
 class BatchDialog(QDialog):
-    def __init__(self, params: DetectParams, chamber: Chamber, dilution: float, parent=None):
+    def __init__(self, params: DetectParams, chamber: Chamber, dilution: float, parent=None, *, dilution_details=None):
         super().__init__(parent)
         self.setWindowTitle("Batch processing")
         self.resize(560, 260)
         self.params, self.chamber, self.dilution = params, chamber, dilution
         self.worker: _Worker | None = None
+        self.dilution_details = dilution_details
 
         self.inp = QLineEdit()
         self.out = QLineEdit()
@@ -68,7 +69,7 @@ class BatchDialog(QDialog):
         self.annot = QCheckBox("Save annotated images")
         self.annot.setChecked(True)
         self.fmt = QComboBox()
-        self.fmt.addItems(["xlsx", "csv"])
+        self.fmt.addItems(["xlsx", "csv", "pdf"])
         form = QFormLayout()
         form.addRow("Image folder:", _path_row(self.inp, "Image folder", self))
         form.addRow("Output folder:", _path_row(self.out, "Output folder", self))
@@ -107,7 +108,7 @@ class BatchDialog(QDialog):
                                    chamber=self.chamber, dilution=self.dilution,
                                    recursive=self.recursive.isChecked(),
                                    save_annotated=self.annot.isChecked(),
-                                   fmt=self.fmt.currentText()))
+                                   fmt=self.fmt.currentText(), dilution_details=self.dilution_details))
         self.worker.progressed.connect(self._progress)
         self.worker.finished_ok.connect(self._done)
         self.worker.failed.connect(self._failed)

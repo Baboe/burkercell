@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import cv2
 from typing import Callable
 
 from .analysis import ImageAnalysis, write_image
@@ -28,7 +29,7 @@ def find_images(folder: str, recursive: bool) -> list[str]:
 
 def run_batch(folder: str, out_dir: str, params: DetectParams, chamber: Chamber,
               dilution: float, *, recursive: bool = True, save_annotated: bool = True,
-              fmt: str = "xlsx",
+              fmt: str = "xlsx", dilution_details=None,
               progress: Callable[[int, int, str], bool] | None = None) -> tuple[list[dict], str]:
     """Analyse every image in ``folder``.
 
@@ -41,6 +42,7 @@ def run_batch(folder: str, out_dir: str, params: DetectParams, chamber: Chamber,
     os.makedirs(out_dir, exist_ok=True)
     rows: list[dict] = []
     pooled: dict[str, list[SquareCount]] = {}
+    pdf_images = {}
     for i, path in enumerate(images):
         rel = os.path.relpath(path, folder)
         sample = os.path.dirname(rel) or os.path.basename(os.path.normpath(folder))
@@ -53,8 +55,12 @@ def run_batch(folder: str, out_dir: str, params: DetectParams, chamber: Chamber,
             s = summarize(CountResult(params.mode, counts, dilution, chamber))
             if not a.grid_found:
                 s.warnings.insert(0, "Counting grid not found; image not counted.")
-            rows.append(make_row(sample, rel, params.mode, dilution, chamber, counts, s, "auto"))
+            rows.append(make_row(sample, rel, params.mode, dilution, chamber, counts, s, "auto", dilution_details))
             pooled.setdefault(sample, []).extend(counts)
+            if fmt == 'pdf' and save_annotated:
+                ok, png = cv2.imencode('.png', a.annotated(params.mode))
+                if ok:
+                    pdf_images[(sample, rel)] = png.tobytes()
             if save_annotated:
                 base = os.path.splitext(rel.replace(os.sep, "__"))[0]
                 ann_dir = os.path.join(out_dir, "annotated")
@@ -64,10 +70,10 @@ def run_batch(folder: str, out_dir: str, params: DetectParams, chamber: Chamber,
             rows.append({"sample": sample, "image": rel, "warnings": f"ERROR: {e}"})
     for sample, counts in pooled.items():
         s = summarize(CountResult(params.mode, counts, dilution, chamber))
-        rows.append(make_row(sample, "ALL", params.mode, dilution, chamber, counts, s, "auto (pooled)"))
+        rows.append(make_row(sample, "ALL", params.mode, dilution, chamber, counts, s, "auto (pooled)", dilution_details))
     if progress:
         progress(len(images), len(images), "done")
     out = os.path.join(out_dir, f"foscount_results.{fmt}")
-    write_rows(rows, out)
+    write_rows(rows, out, images=pdf_images)
     return rows, out
 

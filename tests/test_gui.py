@@ -71,3 +71,34 @@ def test_manual_small_and_mixed(app):
     m._tally(0)
     assert m.summary().n_squares == 0
     m.close()
+
+
+def test_working_dilution_uses_active_corrected_result(app):
+    from foscount.gui.main_window import MainWindow
+    from foscount.gui.dilution_dialog import DilutionDialog
+    from foscount.core.models import Mode
+    w = MainWindow()
+    w.mode.setCurrentIndex(1)
+    w.dilution.setValue(2)
+    w.suspension_ul.setValue(100)
+    w.dye_ul.setValue(100)
+    w.tabs.setCurrentIndex(1)
+    w.manual.n_squares.setValue(1)
+    w.manual.n_small.setValue(0)
+    w.manual._clear()
+    w.manual._tally(0)
+    w.manual._tally(1)
+    summary = w.active_summary()
+    assert summary.live_per_ml == pytest.approx(4 / w.chamber().square_volume_ml)
+    dialog = DilutionDialog(summary, w)
+    assert dialog.basis.currentText() == "Live cells"
+    dialog.target.setText(str(summary.live_per_ml / 2))
+    dialog.volume.setText("2")
+    assert dialog.copy.isEnabled()
+    assert "1 mL" in dialog.result.text()
+    dialog.basis.setCurrentIndex(1)
+    assert dialog.basis.currentData() == summary.concentration_per_ml
+    dialog.close()
+    w.dye_ul.setValue(0)
+    w.dilution.setValue(1)
+    w.close()

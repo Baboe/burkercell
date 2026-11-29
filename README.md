@@ -126,6 +126,36 @@ Layout:
 - `tests` covers the calculations, the counting rule, grid and cell detection on synthetic images, export, batch and a GUI smoke test.
 
 
+### Working dilution, dye correction, PDF and OBS
+
+In trypan mode the original dilution is the factor before staining. Enter the
+actual suspension aliquot mixed with dye (not the entire stock) and the dye
+volume in µL. The effective factor is original × (suspension + dye) / suspension.
+Zero dye preserves older workflows; do not enter a dye-adjusted original factor
+and also enter dye volume. Viability is unchanged. All counts and exports use
+the effective factor exactly once.
+
+Select the image or manual tab and click **Calculate working dilution** in
+Results. Image mode uses the pooled sample. Choose total or live concentration
+(default live in trypan), enter target cells/mL and final mL, and copy the recipe.
+Use the original suspension represented by the corrected concentration, not the
+stained aliquot. Targets greater than the starting concentration need a separate
+concentration procedure.
+
+Export results as Excel, CSV or printable A4 PDF. PDF includes per-image and
+pooled summaries, chamber dimensions, dilution and uncertainty; image reports
+include annotated images. Batch PDF is also available.
+
+**OBS Studio 28 or later:** add and configure your microscope video capture
+source in OBS. Open Tools → WebSocket Server Settings, enable the server,
+use port 4455 and enable authentication. In Foscount click Capture image, enter
+the same port/password, connect and select the microscope input. Capture
+repeatedly to append distinct fields to the same sample. The native-resolution
+PNG is requested without resizing. Optionally select an archive folder;
+otherwise files are temporary for the current session. OBS connection and
+image analysis run off the GUI thread. Passwords are not stored. Manual image
+import remains available. Verify actual resolution and focus with your camera.
+
 ### Counting large and small squares manually
 
 In Chamber settings, the large side defaults to 0.2 mm and the small side to

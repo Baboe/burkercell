@@ -18,11 +18,12 @@ COLUMNS = [
     "large_squares", "small_squares", "large_square_area_mm2", "small_square_area_mm2",
     "small_square_side_mm", "counted_area_mm2", "counted_volume_ml",
     "large_area_source", "small_area_source", "large_square_counts", "small_square_counts",
+    "original_dilution", "suspension_ul", "trypan_blue_ul", "trypan_correction", "effective_dilution",
 ]
 
 
 def make_row(sample: str, image: str, mode: Mode, dilution: float, chamber: Chamber,
-             per_square: list[SquareCount], s: Summary, source: str) -> dict:
+             per_square: list[SquareCount], s: Summary, source: str, dilution_details=None) -> dict:
     if mode == Mode.TRYPAN:
         sq = "; ".join(f"{c.live}/{c.dead}" for c in per_square)
     else:
@@ -37,6 +38,7 @@ def make_row(sample: str, image: str, mode: Mode, dilution: float, chamber: Cham
         "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "mode": "trypan blue (live/dead)" if mode == Mode.TRYPAN else "unstained",
         "dilution": dilution,
+        **(dilution_details or {"original_dilution": dilution, "effective_dilution": dilution, "trypan_correction": 1.0}),
         "squares": s.n_squares,
         "per_square_counts": sq,
         "total_cells": s.total,
@@ -66,9 +68,12 @@ def make_row(sample: str, image: str, mode: Mode, dilution: float, chamber: Cham
     }
 
 
-def write_rows(rows: list[dict], path: str) -> None:
+def write_rows(rows: list[dict], path: str, *, images=None) -> None:
     ext = os.path.splitext(path)[1].lower()
-    if ext == ".xlsx":
+    if ext == ".pdf":
+        from .pdf_report import write_pdf
+        write_pdf(rows, path, images)
+    elif ext == ".xlsx":
         _write_xlsx(rows, path)
     else:
         with open(path, "w", newline="", encoding="utf-8-sig") as f:

@@ -25,7 +25,7 @@ from .allocation_dialog import AllocationDialog
 from .obs_dialog import OBSDialog
 from ..core.detection import DetectParams, score_single_cell
 from ..core.export import make_row, write_rows
-from ..core.grid import empty_grid, to_grid_frame
+from ..core.grid import add_manual_square, empty_grid, to_grid_frame
 from ..core.models import Cell, CellState, Chamber, CountResult, Mode, Square
 from . import theme
 from .batch_dialog import BatchDialog
@@ -33,7 +33,7 @@ from .image_view import ImageView, Tool
 from .manual_entry import ManualEntry
 from .summary_text import summary_html
 
-IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp);;All files (*)"
+IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp);;All files (*)"
 
 HELP = """
 <h3>Foscount — Bürker chamber cell counter</h3>
@@ -69,6 +69,7 @@ keyboard tally counter (L, D, N, Backspace). Select a large or small square row 
 <p>OBS 28+: Tools → WebSocket Server Settings → Enable WebSocket server (port 4455). Set authentication and enter the same password in Capture image. Connect, choose the microscope input, and capture repeatedly; optionally archive PNGs. Avoid duplicate fields.</p>
 <p><b>Cell size:</b> the Detection panel shows expected diameter and accepted range in original pixels. A grid without double-line confirmation falls back to pixel limits. Use a known physical distance to enter measured px/mm, or force pixel sizes. Minimum and maximum limits reject automatic objects only; manual edits remain available. Allow bright-rimmed cells relaxes the dark filter; inspect for glare and adjust sensitivity. Cell size settings never alter counting area or depth.</p>
 <p><b>Plan cell allocation:</b> enter the total original suspension volume (mL), independent of the stained aliquot. Select the active counting tab and open the planner. Add plates, planned flasks and viable-cell cryovials. Select a plate for a maximum-well suggestion; other destinations and any viable reserve are fixed. Cryovial stock is collected for centrifugation, not mixed directly with freezing medium. Copy or export the plan separately as Excel, CSV or PDF. The planner does not change measured concentration.</p>
+<p><b>Grid calibration:</b> the detector fits alternating wide squares and narrow strips on both axes. If the geometry is uncertain, it selects no squares. Choose the correct physical chamber side (not the area override), select Draw square and drag around a complete known square. Confirm its physical size; the new calibration is per image. Additional drawn squares must match the calibrated size and not overlap. If the square is tilted, use the detected deskew where available or align the camera before manual drawing. Re-detect cells only to apply a new calibration; review counts manually.</p>
 <p>Navigation: mouse wheel = zoom, middle button or Alt+drag = pan, F = fit.</p>
 """
 
@@ -567,7 +568,7 @@ class MainWindow(QMainWindow):
             return
         a = self.cur
         grid = a.grid if a is not None and a.grid_found else None
-        p = self.params()
+        p = a.detection_params(self.params()) if a is not None else self.params()
         scale, reason = p.scale(grid)
         lo, hi = p.diameter_bounds_px(grid)
         scale_text = f"{scale:.1f} px/mm ({reason})" if scale else f"Pixel fallback ({reason})"
@@ -663,15 +664,21 @@ class MainWindow(QMainWindow):
             title = f"This image ({a.name})"
             extra = ""
             if not a.grid_found and not (a.grid and a.grid.squares):
-                extra = ("<br><span style='color:#c00'>Counting grid not found. Use "
-                         "<b>Draw square</b> to mark the large squares by hand.</span>")
-            elif a.grid_found and a.grid.px_per_mm:
-                extra = f"<br><span style='color:gray'>Scale: {a.grid.px_per_mm:.0f} px/mm, grid angle {a.grid.angle_deg:.1f}°</span>"
-                if not a.grid.strips_found:
-                    extra += ("<br><span style='color:#B45309'>⚠ Uniform grid without double-line "
-                              "strips: check that <b>Counting square side</b> matches the squares "
-                              f"in this photo (now {self.sq_side.value():g} mm; Bürker large squares "
-                              "are 0.2 mm, small squares 0.05 mm).</span>")
+                extra = ("<br><span style='color:#c00'>Grid uncertain: no verified complete squares. "
+                         "Concentration unavailable. Use <b>Draw square</b> to confirm one "
+                         "known full square; uniform or partial patterns alone do not establish scale.</span>")
+            elif a.grid and a.grid.px_per_mm:
+                source = ("Manual, user-confirmed" if a.grid.calibration_source == "manual"
+                          else "Automatic, square/strip pattern supported")
+                side = a.grid.calibration_side_mm or self.sq_side.value()
+                extra = (f"<br><span style='color:gray'>{source}: "
+                         f"{a.grid.px_per_mm/1000:.4f} px/µm; "
+                         f"side {a.grid.px_per_mm*side:.1f} px; "
+                         f"{len(a.grid.squares)} full squares ({s.n_squares} selected); "
+                         f"angle {a.grid.angle_deg:.2f}°.</span>")
+                if not np.isclose(side, self.sq_side.value()):
+                    extra += ("<br><span style='color:#B45309'>Physical side changed: "
+                              "re-analyse or redraw to update the calibration.</span>")
             self.res_img.setText(summary_html(title, s, mode) + extra)
             big = s.live_per_ml if mode == Mode.TRYPAN and s.live_per_ml is not None else s.concentration_per_ml
             self.res_big.setText(_sup(format_conc(big)) if s.n_squares else "–")
@@ -683,8 +690,12 @@ class MainWindow(QMainWindow):
             self.res_big.setText("–")
             self.res_img.setText("<span style='color:#6B7280'>Open microscope photos of a Bürker chamber to start.</span>")
         if len(self.analyses) > 1:
+            excluded = sum(not an.counts()[0] for an in self.analyses)
+            note = (f"<br><span style='color:#B45309'>{excluded} image(s) have no selected "
+                    "complete squares and are excluded from the pooled count.</span>" if excluded else "")
             self.res_sample.setText("<hr>" + summary_html(
-                f"Sample (all {len(self.analyses)} images pooled)", self.sample_summary(), mode))
+                f"Sample ({len(self.analyses)-excluded} of {len(self.analyses)} images pooled)",
+                self.sample_summary(), mode) + note)
         else:
             self.res_sample.setText("")
         self._fit_labels()
@@ -762,7 +773,7 @@ class MainWindow(QMainWindow):
     def dropEvent(self, ev):
         files = [u.toLocalFile() for u in ev.mimeData().urls() if u.isLocalFile()]
         files = [f for f in files if os.path.splitext(f)[1].lower()
-                 in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}]
+                 in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}]
         if files:
             self.add_images(files)
 
@@ -892,7 +903,7 @@ class MainWindow(QMainWindow):
                         c.state = CellState.LIVE if c.state == CellState.DEAD else CellState.DEAD
                         c.manual = True
                 else:
-                    d = self.params().diameter_px(a.grid if a.grid_found else None)
+                    d = a.detection_params(self.params()).diameter_px(a.grid if a.grid_found else None)
                     dead = bool(mods & Qt.KeyboardModifier.ShiftModifier)
                     c = Cell(x, y, d / 2, manual=True)
                     score_single_cell(a.image, c, d)
@@ -913,14 +924,26 @@ class MainWindow(QMainWindow):
             return
         if a.grid is None:
             a.grid = empty_grid(a.image.shape)
-        pts = to_grid_frame(a.grid, np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]))
-        gx0, gy0 = pts.min(axis=0)
-        gx1, gy1 = pts.max(axis=0)
-        a.grid.squares.append(Square(float(gx0), float(gy0), float(gx1), float(gy1),
-                                     row=-1, col=len(a.grid.squares)))
+        # A new scale must be explicitly confirmed, never silently inherited
+        # from a different image or from the counting area override.
+        side = self.sq_side.value()
+        first = not a.grid.px_per_mm
+        if first and QMessageBox.question(
+                self, "Confirm manual calibration",
+                f"Is the drawn region one complete {side:g} × {side:g} mm counting square? "
+                "Check the actual chamber geometry. This scale applies only to this image. "
+                "If the physical side is different, cancel and change the Chamber side first."
+                ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            add_manual_square(a.grid, a.image, (x0, y0, x1, y1), side)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Draw square", str(exc))
+            return
+        a.grid_found = True
         self.statusBar().showMessage(
-            "Square added. It is counted as one large square "
-            f"({self.sq_side.value():g} × {self.sq_side.value():g} mm).", 6000)
+            "Complete square added. Re-detect cells only to apply the confirmed scale "
+            "(existing cell edits will be replaced)." if first else "Complete square added.", 10000)
         self._refresh()
 
     def _select_all(self, on: bool):

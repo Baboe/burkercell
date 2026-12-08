@@ -18,6 +18,8 @@ def summary_html(title: str, s: Summary, mode: Mode) -> str:
     rows = [f"<span style='color:#2E1D3F; font-weight:600'>{html.escape(title)}</span>",
             f"Squares counted: <b>{s.n_squares}</b> (large {s.n_large}, small {s.n_small})",
             f"Counted area: {s.counted_area_mm2:.8g} mm²; volume: {_sci(s.counted_volume_ml)} mL"]
+    if not s.n_squares:
+        return "<br>".join(rows + ["<b>Concentration unavailable: no selected counting squares.</b>"])
     if mode == Mode.TRYPAN and s.live is not None:
         rows.append(f"Cells: <b>{s.total}</b> (live {s.live}, dead {s.dead})")
     else:

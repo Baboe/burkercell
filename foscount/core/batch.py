@@ -12,7 +12,7 @@ from .detection import DetectParams
 from .export import make_row, write_rows
 from .models import Chamber, CountResult, SquareCount
 
-IMAGE_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 
 
 def find_images(folder: str, recursive: bool) -> list[str]:

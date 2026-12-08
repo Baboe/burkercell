@@ -230,3 +230,34 @@ mixed live/total demands in stock-volume equivalents to avoid double counting.
 Copy or export a standalone allocation plan as CSV, Excel or PDF. Existing
 counting exports remain unchanged. The stock volume defaults to 5 mL and is
 saved as a preference; confirm it for each new sample.
+
+
+### Bürker grid recognition and manual calibration
+
+Automatic grid detection combines projection peaks and long directional
+bright/dark line enhancement on the deskewed original image. It fits observed
+alternating square and strip spacings in both axes rather than selecting the
+largest gap. Both axes must support the physical pattern and agree on scale;
+the square boundaries must be observed and the whole square visible. Missing
+boundaries do not create inferred counting regions. Uniform or uncertain
+grids require manual confirmation; no concentration is reported from zero
+selected squares. The image result displays the optical scale, square side
+in pixels, number of complete and selected squares, deskew and calibration
+source. Pattern-supported estimates still need laboratory confirmation.
+
+For an uncertain image, set the actual physical Chamber side (normally
+0.2 mm), choose Draw square, drag around one fully visible known square and
+confirm its size. This establishes optical calibration for that image only.
+Add more nonoverlapping full squares of the same size, or use Select squares.
+Re-detect cells only to use the new scale, reviewing any prior edits first.
+Align the camera if no automatic deskew was available. Re-analyse/redraw
+after changing physical side, camera geometry or magnification. The
+independent area override affects counted volume only, not optical scale.
+
+To run the optional original-image regression, set
+FOSCOUNT_GRID_REFERENCE_DIR to the extracted raw_microscope folder and run
+pytest tests/test_grid_recognition_real_images.py. The regular CI tests
+include measured candidate profiles, missing-boundary, faint-grid,
+manual-calibration, visibility and area-override tests. Original user
+photographs are kept outside the repository. No cell segmentation,
+size filtering or live/dead algorithm has been changed.

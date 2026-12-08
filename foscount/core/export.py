@@ -46,7 +46,7 @@ def make_row(sample: str, image: str, mode: Mode, dilution: float, chamber: Cham
         "dead_cells": s.dead if s.dead is not None else "",
         "mean_per_square": s.mean_per_square if s.mean_per_square is not None else "",
         "cv_percent": s.cv_percent if s.cv_percent is not None else "",
-        "cells_per_ml": s.concentration_per_ml,
+        "cells_per_ml": s.concentration_per_ml if s.n_squares else "",
         "live_cells_per_ml": s.live_per_ml if s.live_per_ml is not None else "",
         "viability_percent": s.viability_percent if s.viability_percent is not None else "",
         "poisson_95ci_percent": s.poisson_rel_error_percent if s.poisson_rel_error_percent else "",

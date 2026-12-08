@@ -7,9 +7,8 @@ Approach
    column projection profiles sharpest (lines then add up in a single bin while
    cells average out).
 3. Deskew and find line positions as peaks in the projection profiles.
-4. Classify the gaps between consecutive lines. In a Bürker chamber the large
-   counting squares (0.2 mm) are four times wider than the strips between the
-   double lines (0.05 mm), so the largest regular gap is a counting square.
+4. Fit alternating wide counting-square and narrow strip intervals in both
+   axes, using projection and directional candidates. Reject uncertain fits.
 
 All square coordinates are expressed in the *grid frame*: the image rotated by
 ``grid.angle_deg`` around ``grid.center``. Use :func:`to_grid_frame` and
@@ -25,6 +24,7 @@ from scipy.signal import find_peaks, peak_widths
 
 from .fov import field_of_view, fill_outside
 from .models import Chamber, Grid, Square
+from .grid_fit import directional_lines, fit_axis
 
 
 # ----------------------------------------------------------------- transforms
@@ -148,81 +148,120 @@ def find_lines(profile: np.ndarray, min_sep: int) -> tuple[np.ndarray, float]:
     return np.array(out), width
 
 
-def _square_intervals(lines: np.ndarray) -> tuple[list[tuple[float, float]], float | None, bool]:
-    """Pick the gaps between lines that are large counting squares.
-
-    Returns (intervals, square_size_px, confident). ``confident`` is True when
-    strips with ~1/4 of the square size were also found, confirming the scale.
-    """
-    if len(lines) < 2:
-        return [], None, False
-    gaps = np.diff(lines)
-    big = gaps.max()
-    cand = gaps[gaps >= 0.7 * big]
-    size = float(np.median(cand))
-    intervals = [(float(lines[i]), float(lines[i + 1]))
-                 for i, g in enumerate(gaps) if 0.8 * size <= g <= 1.2 * size]
-    ratio = 0.05 / 0.2
-    has_strips = bool(np.any(np.abs(gaps / size - ratio) < 0.08))
-    return intervals, size, has_strips
+def square_is_visible(grid: Grid, q: Square, shape, fov=None) -> bool:
+    """The entire square polygon must lie inside the image and illuminated field."""
+    h, w = shape[:2]
+    pts = np.round(square_corners(grid, q)).astype(np.int32)
+    if not all(0 <= x < w and 0 <= y < h for x, y in pts):
+        return False
+    if fov is None:
+        return True
+    x0, y0 = pts.min(axis=0)
+    x1, y1 = pts.max(axis=0)
+    mask = np.zeros((y1-y0+1, x1-x0+1), np.uint8)
+    cv2.fillConvexPoly(mask, pts - [x0, y0], 1)
+    return bool(np.all(fov[y0:y1+1, x0:x1+1][mask > 0]))
 
 
 def detect_grid(img: np.ndarray, chamber: Chamber | None = None,
-                max_angle: float = 12.0) -> Grid | None:
-    """Detect the counting grid. Returns ``None`` if no square was found."""
+                max_angle: float = 12.0, *, diagnostics=None) -> Grid | None:
+    """Fit an observed Bürker lattice. Unconfirmed geometry returns None.
+
+    Optional diagnostics records candidate positions and strengths, the chosen
+    method and angle. No partial or inferred squares are selected.
+    """
     chamber = chamber or Chamber()
     gray = _to_gray(img)
     h, w = gray.shape
     center = (w / 2.0, h / 2.0)
     fov = field_of_view(gray)
     gray = fill_outside(gray, fov)
-
-    best: Grid | None = None
-    best_score = -1.0
+    best = None
+    best_score = -1.
+    chosen = None
+    attempts = []
+    ratio = chamber.strip_mm / chamber.square_side_mm
     for enh in _line_maps(gray):
         if fov is not None:
             enh = enh * fov
-        angle, score = estimate_angle(enh, max_angle)
+        angle, sharp = estimate_angle(enh, max_angle)
         rot, valid = _rotate(enh, angle, center)
         if fov is not None:
             valid = valid * _rotate(fov.astype(np.float32), angle, center)[0]
         col, row = _profiles(rot, valid)
-        min_sep = max(3, int(min(h, w) * 0.004))
-        v, vw = find_lines(col, min_sep)
-        hl, hw = find_lines(row, min_sep)
-        xi, xs, xconf = _square_intervals(v)
-        yi, ys, yconf = _square_intervals(hl)
-        if not xi or not yi:
-            continue
-        # squares must be (roughly) square and big enough to count in; tiny
-        # "squares" come from the 2-3 lines of a double/triple line
-        if not (0.75 < xs / ys < 1.33):
-            continue
-        if min(xs, ys) < 0.08 * min(h, w):
-            continue
-        sc = (score + (1.0 if (xconf and yconf) else 0.0)
-              + 0.25 * np.log1p(len(xi) * len(yi)))
-        if sc > best_score:
-            squares = []
-            for r, (y0, y1) in enumerate(yi):
-                for c, (x0, x1) in enumerate(xi):
-                    squares.append(Square(x0, y0, x1, y1, row=r, col=c))
-            if fov is not None:  # only squares completely inside the field
-                tmp = Grid(angle_deg=angle, center=center)
-                keep = []
-                for q in squares:
-                    pts = np.round(square_corners(tmp, q)).astype(int)
-                    if all(0 <= x < w and 0 <= y < h and fov[y, x] for x, y in pts):
-                        keep.append(q)
-                squares = keep
-                if not squares:
-                    continue
-            px_per_mm = 0.5 * (xs + ys) / chamber.square_side_mm
-            best = Grid(angle_deg=angle, center=center, squares=squares,
-                        px_per_mm=px_per_mm, v_lines=list(v), h_lines=list(hl),
-                        line_width_px=max(vw, hw), strips_found=bool(xconf and yconf))
-            best_score = sc
+        sep = max(3, int(min(h, w) * .004))
+        v, vw = find_lines(col, sep)
+        hl, hw = find_lines(row, sep)
+        rg, _ = _rotate(gray, angle, center)
+        methods = [
+            ("projection", ((v, np.ones(len(v))), (hl, np.ones(len(hl)))), max(vw, hw)),
+            ("directional", directional_lines(rg, valid), max(3., min(12., max(vw, hw)))),
+        ]
+        for method, (vx, hx), width in methods:
+            fx = fit_axis(*vx, .08 * min(h, w), ratio)
+            fy = fit_axis(*hx, .08 * min(h, w), ratio)
+            attempt = dict(angle=angle, method=method, v=vx[0].tolist(), h=hx[0].tolist(),
+                           v_strength=vx[1].tolist(), h_strength=hx[1].tolist())
+            attempts.append(attempt)
+            for x in fx:
+                for y in fy:
+                    if not .95 <= x[1] / y[1] <= 1.05:
+                        continue
+                    squares = [Square(x0, y0, x1, y1, r, c)
+                               for r, (y0, y1) in enumerate(y[2])
+                               for c, (x0, x1) in enumerate(x[2])]
+                    grid = Grid(angle_deg=angle, center=center,
+                                px_per_mm=(x[1] + y[1]) / (2 * chamber.square_side_mm),
+                                v_lines=x[3], h_lines=y[3], line_width_px=width,
+                                strips_found=True, calibration_source="pattern",
+                                calibration_side_mm=chamber.square_side_mm)
+                    grid.squares = [q for q in squares if square_is_visible(grid, q, gray.shape, fov)]
+                    if not grid.squares:
+                        continue
+                    score = (x[0] + y[0] + .5 * len(grid.squares)
+                             + (1.5 if method == "projection"
+                                else 1.5 * np.log1p(sum(vx[1]) + sum(hx[1]))))
+                    if score > best_score:
+                        best, best_score, chosen = grid, score, attempt
+    if diagnostics is not None:
+        diagnostics.update(attempts=attempts, chosen=chosen)
     return best
+
+
+def add_manual_square(grid: Grid, img: np.ndarray, rect, side_mm: float) -> Square:
+    """Validate a user-confirmed full square; establish per-image calibration.
+
+    rect contains x0, y0, x1, y1 in original image pixels. The caller must
+    confirm the known physical side; never reuse it on a different image.
+    """
+    if not np.isfinite(side_mm) or side_mm <= 0:
+        raise ValueError("Confirm a positive physical square side.")
+    x0, y0, x1, y1 = rect
+    pts = to_grid_frame(grid, np.array([[x0,y0],[x1,y0],[x1,y1],[x0,y1]]))
+    gx0, gy0 = pts.min(axis=0)
+    gx1, gy1 = pts.max(axis=0)
+    width, height = gx1-gx0, gy1-gy0
+    if min(width, height) < 8 or not .9 <= width/height <= 1.1:
+        raise ValueError("Draw one complete near-square region, not a strip or partial square.")
+    q = Square(float(gx0), float(gy0), float(gx1), float(gy1), row=-1, col=len(grid.squares))
+    if not square_is_visible(grid, q, img.shape, field_of_view(_to_gray(img))):
+        raise ValueError("The square must be completely within the illuminated image.")
+    measured = (width + height) / 2
+    if grid.px_per_mm:
+        if grid.calibration_side_mm is not None and not np.isclose(grid.calibration_side_mm, side_mm):
+            raise ValueError("The chamber side changed. Re-analyse or clear the grid before calibrating again.")
+        if abs(measured / (grid.px_per_mm * side_mm) - 1) > .10:
+            raise ValueError("The drawn square does not match the calibrated full-square size.")
+    for other in grid.squares:
+        overlap = max(0, min(q.x1, other.x1)-max(q.x0, other.x0)) * max(0, min(q.y1, other.y1)-max(q.y0, other.y0))
+        if overlap > .02 * min(width*height, (other.x1-other.x0)*(other.y1-other.y0)):
+            raise ValueError("This region overlaps an existing square. Use Select squares instead.")
+    if not grid.px_per_mm:
+        grid.px_per_mm = float(measured / side_mm)
+        grid.calibration_source = "manual"
+        grid.calibration_side_mm = side_mm
+    grid.squares.append(q)
+    return q
 
 
 def empty_grid(img_shape: tuple[int, ...]) -> Grid:

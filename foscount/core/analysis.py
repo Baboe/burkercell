@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
@@ -59,10 +59,19 @@ class ImageAnalysis:
         self.grid = g if g is not None else empty_grid(self.image.shape)
         return self.grid_found
 
+    def detection_params(self, params: DetectParams) -> DetectParams:
+        # Use a confirmed manual scale only on the image where it was drawn.
+        # Explicit detection overrides and pixel mode retain precedence.
+        if (self.grid is not None and self.grid.calibration_source == "manual"
+                and self.grid.px_per_mm and params.calibration_px_per_mm is None
+                and not params.force_pixel_scale):
+            return replace(params, calibration_px_per_mm=self.grid.px_per_mm)
+        return params
+
     def detect_cells(self, params: DetectParams) -> None:
         if self.grid is None:
             self.grid = empty_grid(self.image.shape)
-        self.cells = detect_cells(self.image, params, self.grid if self.grid_found else None)
+        self.cells = detect_cells(self.image, self.detection_params(params), self.grid if self.grid_found else None)
 
     def run(self, params: DetectParams, chamber: Chamber) -> None:
         self.detect_grid(chamber)

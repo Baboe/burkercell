@@ -156,6 +156,27 @@ otherwise files are temporary for the current session. OBS connection and
 image analysis run off the GUI thread. Passwords are not stored. Manual image
 import remains available. Verify actual resolution and focus with your camera.
 
+### Cell size and image calibration
+
+Cell recognition uses the confirmed double-line grid estimate only when the
+detected axes agree within 10%; an ambiguous or absent grid uses pixel limits
+instead. In Detection, enter a known measured scale in pixels/mm if available:
+measure a known physical length in the original image (pixels / length in mm).
+This override changes detection, not the selected counting regions or chamber
+volume. "Use pixel sizes regardless of grid" bypasses physical calibration.
+Recheck calibration whenever the objective, camera resolution or crop changes.
+
+Set typical cell diameter and minimum/maximum automatic object diameter in µm
+(calibrated) or original-image pixels (fallback). Initial UI values are 12 µm
+typical, 8–32 µm limits, or 30 px typical and 14–60 px limits. These are tuning
+starting points, not established cell-line sizes. Existing saved typical size
+settings are retained. The displayed pixel range updates with the current
+image. Segmentation uses equivalent-area diameter; Hough uses circle diameter.
+All automatic candidates are filtered after splitting and after rescaling.
+Manual edits and border counting rules are unchanged. "Allow bright-rimmed
+cells" relaxes the old dark-outline requirement; disable if glare is counted.
+Review stained cells separately: size is not a viability criterion.
+
 ### Counting large and small squares manually
 
 In Chamber settings, the large side defaults to 0.2 mm and the small side to

@@ -66,6 +66,7 @@ cells/mL for a standard Bürker chamber.</p>
 keyboard tally counter (L, D, N, Backspace). Select a large or small square row to tally that type. Either square count may be zero, but count at least one square. Concentration uses total cells divided by combined counted volume times dilution. Do not count overlapping areas twice.</p>
 <p>Calculate working dilution uses the pooled image or current manual concentration, corrected for dye. Use the original suspension, not the stained aliquot. PDF reports include annotated images when available.</p>
 <p>OBS 28+: Tools → WebSocket Server Settings → Enable WebSocket server (port 4455). Set authentication and enter the same password in Capture image. Connect, choose the microscope input, and capture repeatedly; optionally archive PNGs. Avoid duplicate fields.</p>
+<p><b>Cell size:</b> the Detection panel shows expected diameter and accepted range in original pixels. A grid without double-line confirmation falls back to pixel limits. Use a known physical distance to enter measured px/mm, or force pixel sizes. Minimum and maximum limits reject automatic objects only; manual edits remain available. Allow bright-rimmed cells relaxes the dark filter; inspect for glare and adjust sensitivity. Cell size settings never alter counting area or depth.</p>
 <p>Navigation: mouse wheel = zoom, middle button or Alt+drag = pan, F = fit.</p>
 """
 
@@ -213,12 +214,37 @@ class MainWindow(QMainWindow):
         self.diam_um.setRange(1, 200)
         self.diam_um.setValue(12)
         self.diam_um.setSuffix(" µm")
-        self.diam_um.setToolTip("Typical cell diameter (used when the grid gives a scale)")
+        self.diam_um.setToolTip("Typical cell diameter, used with a confirmed or manual scale.")
         self.diam_px = QDoubleSpinBox()
         self.diam_px.setRange(3, 500)
-        self.diam_px.setValue(20)
+        self.diam_px.setValue(30)
         self.diam_px.setSuffix(" px")
-        self.diam_px.setToolTip("Cell diameter in pixels, used only when no grid scale is available")
+        self.diam_px.setToolTip("Typical diameter in original image pixels when scale is unknown or pixel mode is selected.")
+        self.min_um = QDoubleSpinBox()
+        self.max_um = QDoubleSpinBox()
+        self.min_px = QDoubleSpinBox()
+        self.max_px = QDoubleSpinBox()
+        for w, default, suffix in ((self.min_um, 8, " µm"), (self.max_um, 32, " µm"),
+                                   (self.min_px, 14, " px"), (self.max_px, 60, " px")):
+            w.setDecimals(1)
+            w.setRange(1, 500)
+            w.setValue(default)
+            w.setSuffix(suffix)
+            w.setToolTip("Reject automatic detections outside this diameter. Manual edits are not filtered.")
+        for low, high in ((self.min_um, self.max_um), (self.min_px, self.max_px)):
+            low.valueChanged.connect(lambda v, h=high: h.setValue(v) if v > h.value() else None)
+            high.valueChanged.connect(lambda v, l=low: l.setValue(v) if v < l.value() else None)
+        self.calibration = QDoubleSpinBox()
+        self.calibration.setDecimals(2)
+        self.calibration.setRange(0, 100000)
+        self.calibration.setSpecialValueText("Auto")
+        self.calibration.setToolTip("Optional measured pixels/mm, independent of counting square area. Enter 0 for auto.")
+        self.pixel_mode = QCheckBox("Use pixel sizes regardless of grid")
+        self.relax_dark = QCheckBox("Allow bright-rimmed cells")
+        self.relax_dark.setChecked(True)
+        self.relax_dark.setToolTip("Relax the dark-outline filter; useful for bright cells, but may admit glare. Size limits still apply.")
+        self.size_info = QLabel()
+        self.size_info.setWordWrap(True)
         self.sens = QSlider(Qt.Orientation.Horizontal)
         self.sens.setRange(0, 100)
         self.sens.setValue(50)
@@ -234,8 +260,10 @@ class MainWindow(QMainWindow):
         self.show_unc = QCheckBox("Show cells outside counted squares")
         self.show_unc.setChecked(True)
         self.show_unc.toggled.connect(self._show_unc)
-        for w in (self.diam_um, self.diam_px):
+        for w in (self.diam_um, self.diam_px, self.min_um, self.max_um, self.min_px, self.max_px, self.calibration):
             w.valueChanged.connect(self._params_changed)
+        self.pixel_mode.toggled.connect(self._params_changed)
+        self.relax_dark.toggled.connect(self._params_changed)
         self.sens.valueChanged.connect(lambda v: (self.sens_lbl.setText(str(v)), self._params_changed()))
         self.split.toggled.connect(self._params_changed)
         self.dead_thr.valueChanged.connect(self._dead_changed)
@@ -243,7 +271,13 @@ class MainWindow(QMainWindow):
         df = QFormLayout()
         dgl.addLayout(df)
         df.addRow("Cell diameter:", self.diam_um)
-        df.addRow("…without scale:", self.diam_px)
+        df.addRow("Min / max calibrated diameter:", self._size_pair(self.min_um, self.max_um))
+        df.addRow("Typical without scale:", self.diam_px)
+        df.addRow("Min / max pixel diameter:", self._size_pair(self.min_px, self.max_px))
+        df.addRow("Measured scale (px/mm):", self.calibration)
+        df.addRow(self.pixel_mode)
+        df.addRow(self.relax_dark)
+        df.addRow(self.size_info)
         sl = QHBoxLayout()
         sl.addWidget(self.sens, 1)
         sl.addWidget(self.sens_lbl)
@@ -473,11 +507,34 @@ class MainWindow(QMainWindow):
                         small_square_side_mm=self.small_side.value(),
                         small_square_area_override_mm2=self.small_area.value() if self.small_area_manual.isChecked() else None)
 
+    @staticmethod
+    def _size_pair(low, high):
+        row = QHBoxLayout()
+        row.addWidget(low)
+        row.addWidget(high)
+        return row
+
+    def _update_size_info(self):
+        if not hasattr(self, "size_info"):
+            return
+        a = self.cur
+        grid = a.grid if a is not None and a.grid_found else None
+        p = self.params()
+        scale, reason = p.scale(grid)
+        lo, hi = p.diameter_bounds_px(grid)
+        scale_text = f"{scale:.1f} px/mm ({reason})" if scale else f"Pixel fallback ({reason})"
+        self.size_info.setText(f"{scale_text}\nExpected {p.diameter_px(grid):.1f} px; accepted {lo:.1f}–{hi:.1f} px."
+                               + ("\nVerify physical scale against a known distance." if scale is None else ""))
+
     def params(self) -> DetectParams:
         return DetectParams(mode=self.mode.currentData(), cell_diameter_um=self.diam_um.value(),
                             cell_diameter_px=self.diam_px.value(), sensitivity=self.sens.value(),
                             split_touching=self.split.isChecked(),
-                            dead_threshold=float(self.dead_thr.value()))
+                            dead_threshold=float(self.dead_thr.value()),
+                            min_diameter_um=self.min_um.value(), max_diameter_um=self.max_um.value(),
+                            min_diameter_px=self.min_px.value(), max_diameter_px=self.max_px.value(),
+                            calibration_px_per_mm=self.calibration.value() or None,
+                            force_pixel_scale=self.pixel_mode.isChecked(), require_dark=not self.relax_dark.isChecked())
 
     def _load_settings(self):
         s = self.settings
@@ -487,7 +544,13 @@ class MainWindow(QMainWindow):
             self.suspension_ul.setValue(float(s.value("suspension_ul", 100)))
             self.dye_ul.setValue(float(s.value("dye_ul", 0)))
             self.diam_um.setValue(float(s.value("diam_um", 12)))
-            self.diam_px.setValue(float(s.value("diam_px", 20)))
+            self.diam_px.setValue(float(s.value("diam_px", 30)))
+            for key, widget, default in (("min_um", self.min_um, 8), ("max_um", self.max_um, 32),
+                                         ("min_px", self.min_px, 14), ("max_px", self.max_px, 60),
+                                         ("calibration", self.calibration, 0)):
+                widget.setValue(float(s.value(key, default)))
+            self.pixel_mode.setChecked(str(s.value("pixel_mode", "false")).lower() == "true")
+            self.relax_dark.setChecked(str(s.value("relax_dark", "true")).lower() == "true")
             self.sens.setValue(int(s.value("sens", 50)))
             self.dead_thr.setValue(int(s.value("dead_thr", 20)))
             self.split.setChecked(str(s.value("split", "true")).lower() == "true")
@@ -512,6 +575,12 @@ class MainWindow(QMainWindow):
         s.setValue("dye_ul", self.dye_ul.value())
         s.setValue("diam_um", self.diam_um.value())
         s.setValue("diam_px", self.diam_px.value())
+        for key, widget in (("min_um", self.min_um), ("max_um", self.max_um),
+                            ("min_px", self.min_px), ("max_px", self.max_px),
+                            ("calibration", self.calibration)):
+            s.setValue(key, widget.value())
+        s.setValue("pixel_mode", self.pixel_mode.isChecked())
+        s.setValue("relax_dark", self.relax_dark.isChecked())
         s.setValue("sens", self.sens.value())
         s.setValue("dead_thr", self.dead_thr.value())
         s.setValue("split", self.split.isChecked())
@@ -532,6 +601,7 @@ class MainWindow(QMainWindow):
         return self.analyses[i] if 0 <= i < len(self.analyses) else None
 
     def _refresh(self):
+        self._update_size_info()
         mode = self.mode.currentData()
         self.effective_label.setText(f"{self.effective_dilution():.8g} (×{self.dilution_metadata()['trypan_correction']:.8g} dye correction)")
         a = self.cur
@@ -705,6 +775,7 @@ class MainWindow(QMainWindow):
         self._refresh()
 
     def _params_changed(self, *_):
+        self._update_size_info()
         a = self.cur
         if a is None:
             return

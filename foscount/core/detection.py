@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import cv2
 import numpy as np
@@ -17,7 +18,7 @@ from .models import Cell, CellState, Grid, Mode, Square, SquareCount
 class DetectParams:
     mode: Mode = Mode.UNSTAINED
     cell_diameter_um: float = 12.0  # used when the grid gives a px/mm scale
-    cell_diameter_px: float = 20.0  # fallback when no scale is known
+    cell_diameter_px: float = 30.0  # fallback when no scale is known
     sensitivity: int = 50  # 0..100, higher finds fainter objects
     min_size: float = 0.6  # relative to expected diameter
     max_size: float = 2.0
@@ -28,10 +29,61 @@ class DetectParams:
     dead_threshold: float = 20.0  # trypan stain score above which a cell is dead
     mask_grid_lines: bool = True
 
+    # Optional absolute limits; None retains the relative API for callers.
+    min_diameter_um: float | None = None
+    max_diameter_um: float | None = None
+    min_diameter_px: float | None = None
+    max_diameter_px: float | None = None
+    calibration_px_per_mm: float | None = None
+    force_pixel_scale: bool = False
+
+    def __post_init__(self):
+        for v in (self.cell_diameter_um, self.cell_diameter_px, self.min_size, self.max_size,
+                  self.min_diameter_um, self.max_diameter_um, self.min_diameter_px,
+                  self.max_diameter_px, self.calibration_px_per_mm):
+            if v is not None and (not math.isfinite(v) or v <= 0):
+                raise ValueError("Cell sizes and calibration must be positive and finite.")
+        for low, high in ((self.min_size, self.max_size),
+                          (self.min_diameter_um, self.max_diameter_um),
+                          (self.min_diameter_px, self.max_diameter_px)):
+            if low is not None and high is not None and low > high:
+                raise ValueError("Minimum diameter must not exceed maximum diameter.")
+
+    def scale(self, grid: Grid | None) -> tuple[float | None, str]:
+        """Detection scale only. Never change selected squares or chamber volume."""
+        if self.force_pixel_scale:
+            return None, "pixel override"
+        if self.calibration_px_per_mm is not None:
+            return self.calibration_px_per_mm, "manual calibration"
+        if grid is None or not grid.px_per_mm:
+            return None, "no grid calibration"
+        if not grid.strips_found:
+            return None, "ambiguous grid: no double-line confirmation"
+        if not math.isfinite(grid.px_per_mm) or grid.px_per_mm <= 0:
+            return None, "invalid grid calibration"
+        if grid.squares:
+            widths = [q.x1 - q.x0 for q in grid.squares]
+            heights = [q.y1 - q.y0 for q in grid.squares]
+            width, height = float(np.median(widths)), float(np.median(heights))
+            if height <= 0 or not 0.90 <= width / height <= 1.10:
+                return None, "ambiguous grid: inconsistent axes"
+        return grid.px_per_mm, "double-line grid estimate"
+
     def diameter_px(self, grid: Grid | None) -> float:
-        if grid is not None and grid.px_per_mm:
-            return max(4.0, self.cell_diameter_um * 1e-3 * grid.px_per_mm)
-        return max(4.0, self.cell_diameter_px)
+        scale, _ = self.scale(grid)
+        return max(4.0, self.cell_diameter_um * 1e-3 * scale if scale else self.cell_diameter_px)
+
+    def diameter_bounds_px(self, grid: Grid | None) -> tuple[float, float]:
+        scale, _ = self.scale(grid)
+        d = self.diameter_px(grid)
+        low, high = (self.min_diameter_um, self.max_diameter_um) if scale else (
+            self.min_diameter_px, self.max_diameter_px)
+        factor = scale / 1000 if scale else 1.0
+        lo = low * factor if low is not None else self.min_size * d
+        hi = high * factor if high is not None else self.max_size * d
+        if lo > hi:
+            raise ValueError("Minimum diameter must not exceed maximum diameter.")
+        return lo, hi
 
 
 def _odd(n: float) -> int:
@@ -111,7 +163,7 @@ def _scaled_grid(grid: Grid, f: float) -> Grid:
                          for q in grid.squares],
                 px_per_mm=grid.px_per_mm * f if grid.px_per_mm else None,
                 v_lines=[v * f for v in grid.v_lines], h_lines=[h * f for h in grid.h_lines],
-                line_width_px=grid.line_width_px * f)
+                line_width_px=grid.line_width_px * f, strips_found=grid.strips_found)
 
 
 def detect_cells(img: np.ndarray, params: DetectParams,
@@ -122,22 +174,26 @@ def detect_cells(img: np.ndarray, params: DetectParams,
     upsampled copy so the morphological steps have enough pixels to work with.
     """
     d = params.diameter_px(grid)
+    lo, hi = params.diameter_bounds_px(grid)
     if d >= MIN_CELL_PX:
-        return _detect_cells(img, params, grid)
-    f = min(4.0, MIN_CELL_PX / d)
-    big = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
-    p2 = DetectParams(**{**params.__dict__, "cell_diameter_px": params.cell_diameter_px * f})
-    cells = _detect_cells(big, p2, _scaled_grid(grid, f) if grid is not None else None)
-    for c in cells:
-        c.x, c.y, c.radius = c.x / f, c.y / f, c.radius / f
-    return cells
+        cells = _detect_cells(img, params, grid, sizes=(d, lo, hi))
+    else:
+        f = min(4.0, MIN_CELL_PX / d)
+        big = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+        cells = _detect_cells(big, params, _scaled_grid(grid, f) if grid is not None else None,
+                              sizes=(d * f, lo * f, hi * f))
+        for c in cells:
+            c.x, c.y, c.radius = c.x / f, c.y / f, c.radius / f
+    # All automatic routes, including split blobs and Hough, obey the same
+    # measured diameter in the original image, not the upsampled image.
+    return [c for c in cells if lo <= 2 * c.radius <= hi]
 
 
 def _detect_cells(img: np.ndarray, params: DetectParams,
-                  grid: Grid | None = None) -> list[Cell]:
+                  grid: Grid | None = None, *, sizes=None) -> list[Cell]:
     color = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    d = params.diameter_px(grid)
+    d, lo, hi = sizes if sizes is not None else (params.diameter_px(grid), *params.diameter_bounds_px(grid))
     r_exp = d / 2.0
     fov = field_of_view(gray)
     gray = fill_outside(gray, fov)
@@ -145,7 +201,9 @@ def _detect_cells(img: np.ndarray, params: DetectParams,
     # background and deviation map: cells differ from the background, darker
     # rims and (for live cells) brighter centres both count.
     lines = None
-    if params.mask_grid_lines and grid is not None and (grid.v_lines or grid.h_lines):
+    # Do not erase image detail using an unconfirmed grid (including false lines).
+    if (params.mask_grid_lines and grid is not None and grid.strips_found
+            and (grid.v_lines or grid.h_lines)):
         # paint the grid lines out so cells lying on a line are not cut in two
         lines = line_mask(grid, gray.shape, width=int(round(grid.line_width_px * 1.5 + 4)))
         g8 = np.clip(gray, 0, 255).astype(np.uint8)
@@ -174,8 +232,8 @@ def _detect_cells(img: np.ndarray, params: DetectParams,
 
     labels, n = split_blobs(binary, r_exp) if params.split_touching else ndi.label(binary)
 
-    a_min = np.pi * (params.min_size * r_exp) ** 2
-    a_max = np.pi * (params.max_size * r_exp) ** 2
+    a_min = np.pi * (lo / 2) ** 2
+    a_max = np.pi * (hi / 2) ** 2
     cells: list[Cell] = []
     for lab_id, sl in enumerate(ndi.find_objects(labels) if n > 0 else [], start=1):
         if sl is None:
@@ -197,7 +255,8 @@ def _detect_cells(img: np.ndarray, params: DetectParams,
     if params.circle_pass:
         raw_dev = np.abs(gray - bg)
         cells += _circle_pass(gray, raw_dev, med + k * spread, cells, r_exp, params.sensitivity,
-                              lines)
+                              lines, diameter_bounds=(lo, hi))
+    cells = [c for c in cells if lo <= 2 * c.radius <= hi]
 
     # real cells in brightfield always show a dark outline or a dark (stained)
     # body; bright grid-line remnants and glare do not
@@ -237,7 +296,7 @@ def _dark_contrast(gray: np.ndarray, bg: np.ndarray, c: Cell) -> float:
 
 def _circle_pass(gray: np.ndarray, dev: np.ndarray, thr: float, found: list[Cell],
                  r_exp: float, sensitivity: int,
-                 lines: np.ndarray | None = None) -> list[Cell]:
+                 lines: np.ndarray | None = None, *, diameter_bounds=None) -> list[Cell]:
     """Find round cells missed by the threshold mask (faint or partial
     outlines, touching pairs) with a Hough circle transform.
 
@@ -247,10 +306,11 @@ def _circle_pass(gray: np.ndarray, dev: np.ndarray, thr: float, found: list[Cell
     g8 = cv2.GaussianBlur(np.clip(gray, 0, 255).astype(np.uint8), (0, 0), max(1.0, r_exp / 6))
     # votes scale with the circumference, so the threshold scales with radius
     acc = max(6, int(round(r_exp * (2.0 - 0.016 * float(np.clip(sensitivity, 0, 100))))))
+    lo, hi = diameter_bounds if diameter_bounds is not None else (1.2 * r_exp, 3 * r_exp)
     circles = cv2.HoughCircles(g8, cv2.HOUGH_GRADIENT, dp=1, minDist=max(3, int(1.1 * r_exp)),
                                param1=60, param2=acc,
-                               minRadius=max(2, int(0.6 * r_exp)),
-                               maxRadius=max(3, int(1.5 * r_exp)))
+                               minRadius=max(2, int(math.floor(lo / 2))),
+                               maxRadius=max(3, int(math.ceil(hi / 2))))
     if circles is None:
         return []
     h, w = gray.shape
@@ -266,6 +326,8 @@ def _circle_pass(gray: np.ndarray, dev: np.ndarray, thr: float, found: list[Cell
 
     out: list[Cell] = []
     for x, y, r in circles[0]:
+        if not lo <= 2 * r <= hi:
+            continue
         if any((c.x - x) ** 2 + (c.y - y) ** 2 < (0.8 * max(r, c.radius)) ** 2
                for c in found + out):
             continue

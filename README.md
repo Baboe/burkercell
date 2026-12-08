@@ -206,3 +206,27 @@ existing noise-adaptive segmentation. The configured minimum/maximum
 diameter and shape rejection are unchanged. This corrects the synthetic
 oval-cell failure without admitting the tiny or oversized control objects;
 it is not a claim of fully validated recognition on real samples.
+
+
+### Cell culture allocation planner
+
+Enter **Total suspension volume** (mL) in Sample settings; it describes the
+original available suspension, not the stained aliquot, and never changes
+cells/mL. Choose the active counting tab, then **Plan cell allocation**.
+The measured pooled image or current manual concentration is passed unchanged.
+Trypan mode defaults to viable cells; total cells can be selected for seeding.
+Cryovials and the optional original-flask reserve always use viable cells,
+and require measured viability. Add multiple plates, flasks and cryovials.
+Plate volumes are µL per well; flask and freezing volumes are mL per vessel.
+Overage increases cells and prepared culture master mix, not dispensed volume.
+Cryovial stock is collected and centrifuged; freezing medium resuspends the
+pellet afterward. Recovery losses are not modeled.
+
+Select a plate row to optimize its well count. All other rows and the reserve
+are fixed; the recommendation does not change the row until Apply is clicked.
+An impossible target concentration cannot be solved by reducing well count.
+Negative residuals indicate deficits, not usable stock. The planner reports
+mixed live/total demands in stock-volume equivalents to avoid double counting.
+Copy or export a standalone allocation plan as CSV, Excel or PDF. Existing
+counting exports remain unchanged. The stock volume defaults to 5 mL and is
+saved as a preference; confirm it for each new sample.

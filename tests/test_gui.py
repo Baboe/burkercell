@@ -102,3 +102,39 @@ def test_working_dilution_uses_active_corrected_result(app):
     w.dye_ul.setValue(0)
     w.dilution.setValue(1)
     w.close()
+
+
+def test_allocation_dialog_and_independent_volume(app):
+    from foscount.gui.main_window import MainWindow
+    from foscount.gui.allocation_dialog import AllocationDialog
+    w=MainWindow()
+    w.tabs.setCurrentIndex(1)
+    w.mode.setCurrentIndex(1)
+    w.dilution.setValue(1)
+    w.suspension_ul.setValue(10)
+    w.dye_ul.setValue(10)
+    w.manual.n_squares.setValue(16)
+    w.manual.n_small.setValue(0)
+    w.manual._clear()
+    w.manual.table.item(0,0).setText("101")
+    w.manual.table.item(0,1).setText("2")
+    before=w.active_summary().live_per_ml
+    assert before==pytest.approx(3156250)
+    w.stock_volume.setValue(5)
+    assert w.active_summary().live_per_ml==before
+    dialog=AllocationDialog(w.active_summary(),5,w.dilution_metadata(),w)
+    assert dialog.basis.currentData()=="live"
+    dialog.add_row("cryo")
+    dialog.table.selectRow(0)
+    assert dialog.current_plan.status=="Insufficient cells"
+    assert dialog.current_recommendation.maximum==36
+    dialog.reserve.setText("1500000")
+    assert dialog.current_recommendation.maximum==30
+    dialog.apply_recommendation()
+    assert dialog.current_plan.feasible
+    assert dialog.current_plan.remaining_live==pytest.approx(1531250)
+    dialog.volume.setText("0")
+    assert not dialog.export.isEnabled()
+    dialog.close()
+    w.dye_ul.setValue(0)
+    w.close()

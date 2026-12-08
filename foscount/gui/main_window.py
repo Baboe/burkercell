@@ -21,6 +21,7 @@ from ..core.analysis import ImageAnalysis, write_image
 from ..core.concentration import format_conc, summarize
 from ..core.dilution import Dilution
 from .dilution_dialog import DilutionDialog
+from .allocation_dialog import AllocationDialog
 from .obs_dialog import OBSDialog
 from ..core.detection import DetectParams, score_single_cell
 from ..core.export import make_row, write_rows
@@ -67,6 +68,7 @@ keyboard tally counter (L, D, N, Backspace). Select a large or small square row 
 <p>Calculate working dilution uses the pooled image or current manual concentration, corrected for dye. Use the original suspension, not the stained aliquot. PDF reports include annotated images when available.</p>
 <p>OBS 28+: Tools → WebSocket Server Settings → Enable WebSocket server (port 4455). Set authentication and enter the same password in Capture image. Connect, choose the microscope input, and capture repeatedly; optionally archive PNGs. Avoid duplicate fields.</p>
 <p><b>Cell size:</b> the Detection panel shows expected diameter and accepted range in original pixels. A grid without double-line confirmation falls back to pixel limits. Use a known physical distance to enter measured px/mm, or force pixel sizes. Minimum and maximum limits reject automatic objects only; manual edits remain available. Allow bright-rimmed cells relaxes the dark filter; inspect for glare and adjust sensitivity. Cell size settings never alter counting area or depth.</p>
+<p><b>Plan cell allocation:</b> enter the total original suspension volume (mL), independent of the stained aliquot. Select the active counting tab and open the planner. Add plates, planned flasks and viable-cell cryovials. Select a plate for a maximum-well suggestion; other destinations and any viable reserve are fixed. Cryovial stock is collected for centrifugation, not mixed directly with freezing medium. Copy or export the plan separately as Excel, CSV or PDF. The planner does not change measured concentration.</p>
 <p>Navigation: mouse wheel = zoom, middle button or Alt+drag = pan, F = fit.</p>
 """
 
@@ -209,6 +211,13 @@ class MainWindow(QMainWindow):
         sf.addRow("Suspension mixed (µL):", self.suspension_ul)
         sf.addRow("Trypan blue added (µL):", self.dye_ul)
         sf.addRow("Effective dilution:", self.effective_label)
+        self.stock_volume = QDoubleSpinBox()
+        self.stock_volume.setDecimals(5)
+        self.stock_volume.setRange(0.00001, 1e6)
+        self.stock_volume.setValue(5.0)
+        self.stock_volume.setSuffix(" mL")
+        self.stock_volume.setToolTip("Actual available original suspension; never changes measured cells/mL.")
+        sf.addRow("Total suspension volume:", self.stock_volume)
 
         self.diam_um = QDoubleSpinBox()
         self.diam_um.setRange(1, 200)
@@ -395,6 +404,15 @@ class MainWindow(QMainWindow):
         b_work = QPushButton("Calculate working dilution")
         b_work.clicked.connect(self.calculate_working_dilution)
         rl.addWidget(b_work)
+        self.available_cells = QLabel()
+        self.available_cells.setWordWrap(True)
+        rl.addWidget(self.available_cells)
+        b_plan = QPushButton("Plan cell allocation")
+        b_plan.clicked.connect(self.plan_cell_allocation)
+        rl.addWidget(b_plan)
+        self.stock_volume.valueChanged.connect(self._update_available_cells)
+        self.manual.changed.connect(self._update_available_cells)
+        self.tabs.currentChanged.connect(self._update_available_cells)
 
         right = QWidget()
         right.setObjectName("sideInner")
@@ -479,6 +497,36 @@ class MainWindow(QMainWindow):
     def active_summary(self):
         return self.manual.summary() if self.tabs.currentIndex() == 1 else self.sample_summary()
 
+    def _update_available_cells(self, *_):
+        if not hasattr(self, "available_cells") or not hasattr(self, "side_scroll"):
+            return
+        s = self.active_summary()
+        v = self.stock_volume.value()
+        if not s.n_squares:
+            self.available_cells.setText("Available cells: count squares first.")
+            return
+        text = f"Available total cells: {s.concentration_per_ml*v:,.0f}"
+        if s.live_per_ml is not None:
+            text += f"\nAvailable viable cells: {s.live_per_ml*v:,.0f}"
+        self.available_cells.setText(text)
+
+    def plan_cell_allocation(self):
+        s = self.active_summary()
+        if not s.n_squares:
+            QMessageBox.information(self, "Allocation", "Count at least one square first.")
+            return
+        metadata = self.dilution_metadata()
+        metadata.update(sample=self.sample.text().strip() or "sample",
+                        source="manual" if self.tabs.currentIndex()==1 else "pooled images")
+        dialog = AllocationDialog(s, self.stock_volume.value(), metadata, self)
+        dialog.exec()
+        try:
+            v = float(dialog.volume.text())
+            if self.stock_volume.minimum() <= v <= self.stock_volume.maximum():
+                self.stock_volume.setValue(v)
+        except ValueError:
+            pass
+
     def calculate_working_dilution(self):
         summary = self.active_summary()
         if not summary.n_squares or not summary.total:
@@ -541,6 +589,7 @@ class MainWindow(QMainWindow):
         try:
             self.mode.setCurrentIndex(int(s.value("mode", 0)))
             self.dilution.setValue(float(s.value("dilution", 1.0)))
+            self.stock_volume.setValue(float(s.value("stock_volume_ml", 5.0)))
             self.suspension_ul.setValue(float(s.value("suspension_ul", 100)))
             self.dye_ul.setValue(float(s.value("dye_ul", 0)))
             self.diam_um.setValue(float(s.value("diam_um", 12)))
@@ -571,6 +620,7 @@ class MainWindow(QMainWindow):
         s = self.settings
         s.setValue("mode", self.mode.currentIndex())
         s.setValue("dilution", self.dilution.value())
+        s.setValue("stock_volume_ml", self.stock_volume.value())
         s.setValue("suspension_ul", self.suspension_ul.value())
         s.setValue("dye_ul", self.dye_ul.value())
         s.setValue("diam_um", self.diam_um.value())
@@ -602,6 +652,7 @@ class MainWindow(QMainWindow):
 
     def _refresh(self):
         self._update_size_info()
+        self._update_available_cells()
         mode = self.mode.currentData()
         self.effective_label.setText(f"{self.effective_dilution():.8g} (×{self.dilution_metadata()['trypan_correction']:.8g} dye correction)")
         a = self.cur

@@ -66,8 +66,46 @@ def test_blob_limits_with_oval_and_tiny_particles():
     assert all(14 <= 2*c.radius <= 38 for c in out)
     assert any((c.x-90)**2+(c.y-90)**2 < 64 for c in out)
     assert not any((c.x-30)**2+(c.y-30)**2 < 64 for c in out)
+    assert not any((c.x-145)**2+(c.y-145)**2 < 64 for c in out)
+    oval = next(c for c in out if (c.x-90)**2+(c.y-90)**2 < 64)
+    assert 20 <= 2*oval.radius <= 26  # equivalent diameter, not the blurred halo
+    assert len(out) == 1
 
 def test_manual_classification_not_overwritten():
     c = Cell(20,20,2,CellState.DEAD,manual=True,stain_score=-10)
     det.set_mode([c],Mode.TRYPAN,20)
     assert c.state == CellState.DEAD
+
+
+@pytest.mark.parametrize("background_level", [110, 180, 230])
+@pytest.mark.parametrize("sensitivity", [25, 50, 90])
+def test_flat_field_stained_oval_and_debris(background_level, sensitivity):
+    """High-contrast dust, filled stained oval, and oversized debris."""
+    img = np.full((220,220,3), background_level, np.uint8)
+    cv2.circle(img, (30,30), 4, (5,5,5), -1)
+    # Blue/purple-filled body, no bright interior or perfect circle required.
+    cv2.ellipse(img, (105,100), (13,9), 22, 0, 360, (95,30,55), -1)
+    cv2.circle(img, (178,178), 26, (20,20,20), -1)
+    p = det.DetectParams(mode=Mode.TRYPAN, cell_diameter_px=24,
+                         min_diameter_px=14, max_diameter_px=38,
+                         sensitivity=sensitivity, circle_pass=False,
+                         split_touching=False)
+    out = det.detect_cells(img, p)
+    assert len(out) == 1
+    cell = out[0]
+    assert (cell.x-105)**2+(cell.y-100)**2 < 25
+    assert 20 <= 2*cell.radius <= 26
+    assert cell.state == CellState.DEAD
+
+@pytest.mark.parametrize("diameter", [12, 24])
+def test_flat_field_size_limits_with_upsampling(diameter):
+    img = np.full((200,200,3), 180, np.uint8)
+    cv2.circle(img, (35,35), 3, (20,20,20), -1)
+    cv2.ellipse(img, (100,100), (12,9), 0, 0, 360, (40,40,40), -1)
+    cv2.circle(img, (165,165), 26, (20,20,20), -1)
+    p = det.DetectParams(cell_diameter_px=diameter, min_diameter_px=14,
+                         max_diameter_px=38, circle_pass=False, split_touching=False)
+    out = det.detect_cells(img,p)
+    assert len(out) == 1
+    assert (out[0].x-100)**2+(out[0].y-100)**2 < 25
+    assert 14 <= 2*out[0].radius <= 38

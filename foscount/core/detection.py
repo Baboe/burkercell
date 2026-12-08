@@ -210,8 +210,8 @@ def _detect_cells(img: np.ndarray, params: DetectParams,
         gray = cv2.inpaint(g8, lines, 3, cv2.INPAINT_TELEA).astype(np.float32)
 
     bg = background(gray, d)
-    dev = np.abs(gray - bg)
-    dev = cv2.GaussianBlur(dev, (0, 0), sigmaX=max(1.0, d / 10))
+    raw_dev = np.abs(gray - bg)
+    dev = cv2.GaussianBlur(raw_dev, (0, 0), sigmaX=max(1.0, d / 10))
 
     # robust background spread: only use the lower half of the distribution,
     # which is dominated by empty background even when many cells are present.
@@ -220,7 +220,17 @@ def _detect_cells(img: np.ndarray, params: DetectParams,
     low = valid[valid <= med]
     spread = float(np.median(med - low)) * 1.4826 + 1e-3
     k = 12.0 - 0.1 * float(np.clip(params.sensitivity, 0, 100))  # 12 .. 2
-    binary = (dev > med + k * spread).astype(np.uint8)
+    noise_threshold = med + k * spread
+    # In a nearly uniform field the estimated noise can be much smaller than
+    # one gray level. Thresholding a Gaussian-smoothed map at that level
+    # measures the blur halo, not the object: dust grows and cells exceed max.
+    # Require meaningful contrast in the 8-bit image. In this low-noise
+    # regime there is no need to smooth away noise before measuring area.
+    # Retain the existing noise-adaptive segmentation in textured fields.
+    contrast_floor = 5.0
+    threshold = max(contrast_floor, noise_threshold)
+    measurement_dev = raw_dev if noise_threshold < contrast_floor else dev
+    binary = (measurement_dev > threshold).astype(np.uint8)
     if fov is not None:
         binary[~fov] = 0
 
@@ -253,8 +263,7 @@ def _detect_cells(img: np.ndarray, params: DetectParams,
         cells.append(Cell(cx, cy, float(np.sqrt(area / np.pi))))
 
     if params.circle_pass:
-        raw_dev = np.abs(gray - bg)
-        cells += _circle_pass(gray, raw_dev, med + k * spread, cells, r_exp, params.sensitivity,
+        cells += _circle_pass(gray, raw_dev, threshold, cells, r_exp, params.sensitivity,
                               lines, diameter_bounds=(lo, hi))
     cells = [c for c in cells if lo <= 2 * c.radius <= hi]
 
@@ -268,7 +277,7 @@ def _detect_cells(img: np.ndarray, params: DetectParams,
     if params.require_dark and cells:
         con = np.array([_dark_contrast(gray, bg, c) for c in cells])
         # absolute floor, plus: not much fainter than the typical cell here
-        floor = max(0.6 * (med + k * spread), 0.4 * float(np.median(con)))
+        floor = max(0.6 * threshold, 0.4 * float(np.median(con)))
         cells = [c for c, v in zip(cells, con) if v > floor]
 
     # stain scores are always computed so the mode can be switched later

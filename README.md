@@ -193,3 +193,16 @@ same volume. Viability is live / total × 100. Mixed-size pooled mean and CV are
 omitted rather than comparing unequal squares. Exports contain both square
 counts, both effective areas and separate per-type counts, with full numeric
 precision and four mantissa decimals in Excel scientific notation.
+
+
+#### Low-noise object measurement
+
+In very smooth, nearly uniform images the old adaptive threshold could fall
+below a single gray level and admit the Gaussian blur halo as object area.
+Foscount now applies a five-gray-level contrast floor (8-bit intensity)
+and uses the unblurred deviation map for segmentation when the adaptive
+threshold falls below that floor. Textured microscope fields retain the
+existing noise-adaptive segmentation. The configured minimum/maximum
+diameter and shape rejection are unchanged. This corrects the synthetic
+oval-cell failure without admitting the tiny or oversized control objects;
+it is not a claim of fully validated recognition on real samples.
